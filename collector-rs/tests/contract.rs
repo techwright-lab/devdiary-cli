@@ -471,3 +471,72 @@ fn only_v2_rows_carry_checkout_state() {
         assert_eq!(wire.get(field), None, "{field}");
     }
 }
+
+fn at_prompt(change: serde_json::Value) -> serde_json::Value {
+    let mut row = local_v2();
+    let fields = row.as_object_mut().unwrap();
+    fields.remove("commits");
+    fields.remove("overlap_count");
+    row["event"] = "UserPromptSubmit".into();
+    for (key, value) in change.as_object().unwrap() {
+        row[key.as_str()] = value.clone();
+    }
+    row
+}
+
+#[test]
+fn v2_prompt_facts_freeze_as_a_string_and_a_number() {
+    let row = at_prompt(serde_json::json!({"prompt_origin": "harness", "prompt_repeat": 2}));
+    let wire = frozen(&installation(), &row).unwrap();
+    assert_eq!(wire["prompt_origin"], "harness");
+    assert_eq!(wire["prompt_repeat"], 2);
+    assert_eq!(wire.get("prompt"), None);
+    let last = at_prompt(serde_json::json!({"prompt_repeat": 64}));
+    assert_eq!(frozen(&installation(), &last).unwrap()["prompt_repeat"], 64);
+}
+
+#[test]
+fn v2_refuses_prompt_facts_that_are_not_the_collector_s() {
+    for change in [
+        serde_json::json!({"prompt_origin": "person"}),
+        serde_json::json!({"prompt_origin": "Harness"}),
+        serde_json::json!({"prompt_origin": true}),
+        serde_json::json!({"prompt_repeat": 1}),
+        serde_json::json!({"prompt_repeat": 0}),
+        serde_json::json!({"prompt_repeat": 65}),
+        serde_json::json!({"prompt_repeat": -2}),
+        serde_json::json!({"prompt_repeat": 2.5}),
+        serde_json::json!({"prompt_repeat": "2"}),
+    ] {
+        assert!(
+            frozen(&installation(), &at_prompt(change.clone())).is_none(),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn v2_prompt_facts_ride_only_on_a_prompt() {
+    for event in ["SessionStart", "Stop", "PreToolUse", "SubagentStop"] {
+        for change in [
+            serde_json::json!({"event": event, "prompt_origin": "harness"}),
+            serde_json::json!({"event": event, "prompt_repeat": 2}),
+        ] {
+            assert!(
+                frozen(&installation(), &at_prompt(change.clone())).is_none(),
+                "{change}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_v2_rows_carry_prompt_facts() {
+    let mut config = installation();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    let mut row = at_prompt(serde_json::json!({"prompt_origin": "harness", "prompt_repeat": 2}));
+    row["schema_version"] = 1.into();
+    let wire = frozen(&config, &row).unwrap();
+    assert_eq!(wire.get("prompt_origin"), None);
+    assert_eq!(wire.get("prompt_repeat"), None);
+}

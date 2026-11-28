@@ -38,7 +38,12 @@ pub(crate) const CHECKOUT_STATE: Gate = Gate {
     fields: &["branch", "head_sha", "checkout_key"],
     refusal: "checkout_state_not_accepted",
 };
-const GATES: [&Gate; 2] = [&DECLARED_RUN, &CHECKOUT_STATE];
+pub(crate) const PROMPT_FACTS: Gate = Gate {
+    key: "accepts_prompt_origin",
+    fields: &["prompt_origin", "prompt_repeat"],
+    refusal: "prompt_facts_not_accepted",
+};
+const GATES: [&Gate; 3] = [&DECLARED_RUN, &CHECKOUT_STATE, &PROMPT_FACTS];
 // Delivered IDs are kept so a late duplicate hook firing is still deduplicated
 // instead of being resent as a conflicting observation.
 const TOMBSTONES: i64 = 4000;
@@ -56,6 +61,7 @@ const MARKS_TABLE: &str = "CREATE TABLE IF NOT EXISTS bracket_marks (session_id 
 const SCOPE_FAILURE_TABLE: &str = "CREATE TABLE IF NOT EXISTS scope_refresh_failure (singleton INTEGER PRIMARY KEY CHECK(singleton=1), code TEXT NOT NULL);";
 const GATES_TABLE: &str =
     "CREATE TABLE IF NOT EXISTS accepted_keys (key TEXT PRIMARY KEY) WITHOUT ROWID;";
+const PROMPTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS prompt_counts (session_id TEXT NOT NULL, prompt_id TEXT NOT NULL, count INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(session_id, prompt_id)) WITHOUT ROWID;";
 // Releases up to 0.6.1 kept the one answer they knew in a table of its own.
 const GATES_FROM_0_6: &str = "INSERT OR IGNORE INTO accepted_keys SELECT 'accepts_declared_run_ref' FROM declared_run_accepted;
     DROP TABLE declared_run_accepted;";
@@ -299,6 +305,7 @@ impl Store {
         tx.execute_batch(MARKS_TABLE)?;
         tx.execute_batch(SCOPE_FAILURE_TABLE)?;
         tx.execute_batch(GATES_TABLE)?;
+        tx.execute_batch(PROMPTS_TABLE)?;
         let earlier = tx
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='declared_run_accepted'",
@@ -489,6 +496,30 @@ impl Store {
         };
         tx.commit()?;
         Ok(result)
+    }
+    /// How many prompts this turn has had, this one included. A harness sends a
+    /// later input of a running turn under that turn's prompt ID.
+    pub fn count_prompt(&self, session_id: &str, prompt_id: &str, at: i64) -> Result<u64> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM prompt_counts WHERE at<?",
+            [at - MARK_TTL_NANOS],
+        )?;
+        tx.execute(
+            "INSERT INTO prompt_counts(session_id,prompt_id,count,at) VALUES(?,?,1,?) ON CONFLICT(session_id,prompt_id) DO UPDATE SET count=count+1, at=excluded.at",
+            params![session_id, prompt_id, at],
+        )?;
+        tx.execute(
+            "DELETE FROM prompt_counts WHERE (session_id,prompt_id) IN (SELECT session_id,prompt_id FROM prompt_counts ORDER BY at DESC LIMIT -1 OFFSET ?)",
+            [MAX_MARKS],
+        )?;
+        let count: i64 = tx.query_row(
+            "SELECT count FROM prompt_counts WHERE session_id=? AND prompt_id=?",
+            params![session_id, prompt_id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(count as u64)
     }
     /// An unclosed call may still be waiting for permission, so it counts as
     /// overlap until its session's turn ends; a Post after that links nothing.
@@ -1018,6 +1049,42 @@ mod tests {
             )
             .unwrap();
         assert_eq!(kept, 0);
+    }
+
+    #[test]
+    fn prompts_are_counted_for_each_turn_of_each_session() {
+        let (_dir, store) = store();
+        assert_eq!(store.count_prompt("s1", "p1", 10).unwrap(), 1);
+        assert_eq!(store.count_prompt("s1", "p1", 11).unwrap(), 2);
+        assert_eq!(store.count_prompt("s1", "p2", 12).unwrap(), 1);
+        assert_eq!(store.count_prompt("s2", "p1", 13).unwrap(), 1);
+        assert_eq!(store.count_prompt("s1", "p1", 14).unwrap(), 3);
+    }
+
+    #[test]
+    fn a_prompt_count_older_than_six_hours_starts_again() {
+        let (_dir, store) = store();
+        assert_eq!(store.count_prompt("s1", "p1", 10).unwrap(), 1);
+        assert_eq!(
+            store.count_prompt("s1", "p1", 11 + MARK_TTL_NANOS).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn prompt_counts_are_capped_and_keep_the_newest_turns() {
+        let (_dir, store) = store();
+        for turn in 0..MAX_MARKS + 5 {
+            store.count_prompt("s1", &format!("p{turn}"), turn).unwrap();
+        }
+        let kept: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM prompt_counts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, MAX_MARKS);
+        let newest = format!("p{}", MAX_MARKS + 4);
+        assert_eq!(store.count_prompt("s1", &newest, MAX_MARKS + 5).unwrap(), 2);
+        assert_eq!(store.count_prompt("s1", "p0", MAX_MARKS + 6).unwrap(), 1);
     }
 
     #[test]

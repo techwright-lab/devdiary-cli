@@ -569,7 +569,7 @@ session and show one run once.
 The scope request lists the optional reply keys this collector understands:
 
 ```text
-DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state
+DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin
 ```
 
 The server must send an optional key only to a request that names it in that header.
@@ -621,6 +621,31 @@ answer is saved and withdrawn like the answer for `declared_run_ref`: a missing 
 `false` turns the fields off, and so does a reply that does not list schema v2. The outbox
 refuses a row with one of these fields until the answer is `true`. A repository with
 reftable storage has no branch file, so its rows carry `checkout_key` only.
+
+### Prompts that Claude Code sends, and later prompts of one turn
+
+Claude Code fires `UserPromptSubmit` for a turn that it starts itself, for example when
+background work reports back. It also fires `UserPromptSubmit` again, with the same
+`prompt_id`, for an input that arrives while a turn runs. Without the answer below, the
+hook drops that later event as `observation_conflict`.
+
+With a `true` answer to `accepts_prompt_origin` in the scope reply, the hook adds two
+optional v2 fields to a Claude Code `UserPromptSubmit` row:
+
+- `prompt_origin`: `harness` when the prompt text starts with `<task-notification>`,
+  the text that Claude Code 2.1.332 puts at the start of a background report. The hook
+  compares the start of the text and keeps none of it. The hook leaves the field out for
+  each other prompt. A row with no `prompt_origin` has no known marker. It is not proof
+  that a person typed the prompt: a message from another session and a scheduled task
+  have markers that this collector does not know.
+- `prompt_repeat`: the number of this prompt in its turn, from 2 to 64. The first
+  prompt of a turn has no `prompt_repeat`. The number is part of the observation ID, so
+  a later prompt is a new row and not a conflict. Past 64, a prompt is a conflict as
+  before.
+
+The outbox counts the prompts of a turn in `prompt_counts`, by session and `prompt_id`.
+It holds no text. It keeps the newest 256 turns for six hours. Codex rows carry neither
+field. The answer is saved and withdrawn like the answer for `declared_run_ref`.
 
 No harness can reach the real `~/.claude` or `~/.codex`. Every test module that
 starts a process calls `isolation.guard()` from `setUpModule`: the caller's `HOME`,
@@ -701,7 +726,8 @@ entries and asks before writing them), `devdiary doctor` and `devdiary uninstall
 - The raw allowlist is applied before persistence. Only validated session,
   prompt/tool/child IDs, event-specific model/source/reason/tool name and a local
   observation timestamp survive. The branch, the commit and the checkout key come
-  from the checkout's git directory, not from the hook input. Actor is always unknown; incoming actor claims,
+  from the checkout's git directory, not from the hook input. From a Claude Code
+  prompt the hook keeps one fact: that its text starts with `<task-notification>`. Actor is always unknown; incoming actor claims,
   prompts, transcripts, tool arguments/results and extra fields are discarded.
   CWD must resolve to the exact consented repository or a descendant; sibling
   worktrees and symlink escapes are excluded, without invoking Git.
@@ -711,8 +737,9 @@ entries and asks before writing them), `devdiary doctor` and `devdiary uninstall
   without delivery IDs get random UUIDs: repeated starts/resumes/ends are not
   collapsed. Stop remains a **turn** observation, not SessionEnd; no completion,
   authorship, human minutes or duration is inferred. No binding support is added.
-- Raw stdin is capped at 16 MiB; fields outside the allowlist (prompts, tool input
-  and responses) are skipped without being parsed into memory. The hook runs its
+- Raw stdin is capped at 16 MiB; fields outside the allowlist (tool input and
+  responses) are skipped without being parsed into memory. A Claude Code prompt is
+  decoded to compare its start, and is not kept. The hook runs its
   cheap checks first: parse and event allowlist, plan, registration receipt,
   revocation, repository scope, executable fingerprint, and only then the settings
   re-parse and SQLite. A whole-process 700 ms watchdog covers stdin,

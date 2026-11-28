@@ -74,6 +74,14 @@ def git(*args, identity=GIT_IDENTITY):
     )
 
 
+# The fixture attribute that holds the scope reply's answer for each key.
+GATES = {
+    "served_declared_run": "accepts_declared_run_ref",
+    "served_checkout_state": "accepts_checkout_state",
+    "served_prompt_facts": "accepts_prompt_origin",
+}
+
+
 class InstallationFixture:
     """An installation-scope connection built locally against a fake ingest server."""
 
@@ -89,8 +97,8 @@ class InstallationFixture:
         self.received = []
         self.served_refs = list(self.refs)
         self.served_orchestrators = None
-        self.served_declared_run = None
-        self.served_checkout_state = None
+        for served in GATES:
+            setattr(self, served, None)
         self.served_versions = [1, 2]
         owner = self
 
@@ -121,10 +129,8 @@ class InstallationFixture:
                     key.strip()
                     for key in self.headers.get("DevDiary-Scope-Keys", "").split(",")
                 ]
-                for key, answer in (
-                    ("accepts_declared_run_ref", owner.served_declared_run),
-                    ("accepts_checkout_state", owner.served_checkout_state),
-                ):
+                for served, key in GATES.items():
+                    answer = getattr(owner, served)
                     if answer is not None and key in named:
                         reply[key] = answer
                 self.reply(200, reply)
@@ -181,22 +187,14 @@ class InstallationFixture:
         self.opt_in = opt_in
         # Setup refreshes the scope once. Serve what the connection was approved
         # with, so a test's offer still arrives with the first sync.
-        served = (
-            self.served_refs,
-            self.served_orchestrators,
-            self.served_declared_run,
-            self.served_checkout_state,
-        )
+        names = ("served_refs", "served_orchestrators", *GATES)
+        served = {name: getattr(self, name) for name in names}
         self.served_refs = self.refs
-        self.served_orchestrators = self.served_declared_run = None
-        self.served_checkout_state = None
+        for name in names[1:]:
+            setattr(self, name, None)
         self.install()
-        (
-            self.served_refs,
-            self.served_orchestrators,
-            self.served_declared_run,
-            self.served_checkout_state,
-        ) = served
+        for name, value in served.items():
+            setattr(self, name, value)
         self.outbox = self.connection / "outbox"
         if approved is not None:
             self.approve(list(approved))
@@ -275,6 +273,7 @@ class InstallationFixture:
         event="PostToolUse",
         session="session-1",
         tool="Bash",
+        fields=None,
         **env,
     ):
         event = {
@@ -284,6 +283,7 @@ class InstallationFixture:
             "tool_use_id": tool_use_id,
             "tool_name": tool,
             "tool_input": {"command": "PRIVATE_SENTINEL"},
+            **(fields or {}),
         }
         result = self.run_collector(
             "hook",
@@ -1585,6 +1585,123 @@ class InstallationScopeHookTest(InstallationFixture, unittest.TestCase):
 
 BRACKET_FIELDS = {"commits", "overlap_count", "commit_gap"}
 HOUR_NS = 3_600_000_000_000
+
+
+PROMPT_FIELDS = {"prompt_origin", "prompt_repeat"}
+REPORT = "<task-notification>\n<task-id>PRIVATE_SENTINEL</task-id>"
+
+
+class PromptFactsHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self):
+        self.served_prompt_facts = True
+        self.connect()
+        self.sync()
+
+    def prompt(self, text="PRIVATE_SENTINEL do it", prompt_id="prompt-1", **more):
+        self.hook(
+            self.main,
+            event="UserPromptSubmit",
+            fields={"prompt": text, "prompt_id": prompt_id},
+            **more,
+        )
+
+    def facts(self):
+        return [
+            (row.get("prompt_origin"), row.get("prompt_repeat")) for row in self.rows()
+        ]
+
+    def test_a_later_prompt_of_a_turn_is_a_numbered_row_and_not_a_drop(self):
+        self.accepted()
+        for _ in range(3):
+            self.prompt()
+        self.prompt(prompt_id="prompt-2")
+        self.assertEqual(
+            self.facts(), [(None, None), (None, 2), (None, 3), (None, None)]
+        )
+        rows = self.rows()
+        self.assertEqual(len({row["observation_id"] for row in rows}), 4)
+        self.assertEqual({row["prompt_id"] for row in rows[:3]}, {"prompt-1"})
+        self.assertEqual(self.drops(), {})
+
+    def test_another_session_counts_its_own_turns(self):
+        self.accepted()
+        self.prompt()
+        self.prompt(session="session-2")
+        self.prompt(session="session-2")
+        self.assertEqual(self.facts(), [(None, None), (None, None), (None, 2)])
+
+    def test_a_background_report_is_the_harness_s_prompt(self):
+        self.accepted()
+        self.prompt(REPORT, "prompt-1")
+        self.prompt("PRIVATE_SENTINEL " + REPORT, "prompt-2")
+        self.prompt("", "prompt-3")
+        self.prompt({"text": REPORT}, "prompt-4")
+        self.assertEqual(
+            self.facts(), [("harness", None), (None, None), (None, None), (None, None)]
+        )
+
+    def test_a_report_that_joins_a_turn_is_both(self):
+        self.accepted()
+        self.prompt()
+        self.prompt(REPORT)
+        self.assertEqual(self.facts(), [(None, None), ("harness", 2)])
+
+    def test_no_prompt_text_reaches_the_outbox_or_the_wire(self):
+        self.accepted()
+        self.prompt(REPORT)
+        self.prompt()
+        self.sync()
+        stored = (self.outbox / "collector-rust-v1.sqlite3").read_bytes()
+        for raw in (stored, *self.received):
+            self.assertNotIn(b"PRIVATE_SENTINEL", raw)
+            self.assertNotIn(b"task-notification", raw)
+
+    def test_the_wire_carries_the_facts(self):
+        self.accepted()
+        self.prompt()
+        self.prompt(REPORT)
+        self.sync()
+        sent = [json.loads(raw) for raw in self.received]
+        self.assertEqual(
+            [(row.get("prompt_origin"), row.get("prompt_repeat")) for row in sent],
+            [(None, None), ("harness", 2)],
+        )
+
+    def test_other_events_carry_no_prompt_facts(self):
+        self.accepted()
+        for number, event in enumerate(e for e in EVENTS if e != "UserPromptSubmit"):
+            self.hook(
+                self.main,
+                tool_use_id=f"tool-{number}",
+                event=event,
+                fields={"prompt": REPORT, "prompt_id": "prompt-1"},
+            )
+        for row in self.rows():
+            self.assertEqual(PROMPT_FIELDS & row.keys(), set(), row["event"])
+
+    def test_until_a_refresh_says_true_a_later_prompt_is_a_conflict_as_before(self):
+        self.connect()
+        self.prompt(REPORT)
+        self.prompt()
+        self.assertEqual(self.facts(), [(None, None)])
+        self.assertEqual(self.drops(), {"observation_conflict": 1})
+
+    def test_a_later_false_stops_the_facts(self):
+        self.accepted()
+        self.served_prompt_facts = False
+        self.sync()
+        self.prompt(REPORT)
+        self.assertEqual(self.facts(), [(None, None)])
+
+    def test_past_the_wire_s_limit_a_prompt_is_a_conflict(self):
+        self.accepted()
+        self.prompt()
+        with sqlite3.connect(self.outbox / "collector-rust-v1.sqlite3") as db:
+            db.execute("UPDATE prompt_counts SET count=63")
+        self.prompt()
+        self.prompt()
+        self.assertEqual(self.facts(), [(None, None), (None, 64)])
+        self.assertEqual(self.drops(), {"observation_conflict": 1})
 
 
 CHECKOUT_FIELDS = {"branch", "head_sha", "checkout_key"}

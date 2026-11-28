@@ -244,7 +244,7 @@ const V1_FIELDS: [&str; 17] = [
     "source",
     "reason",
 ];
-const V2_FIELDS: [&str; 12] = [
+const V2_FIELDS: [&str; 14] = [
     "repository_ref",
     "declared_run_ref",
     "orchestrator",
@@ -257,6 +257,8 @@ const V2_FIELDS: [&str; 12] = [
     "branch",
     "head_sha",
     "checkout_key",
+    "prompt_origin",
+    "prompt_repeat",
 ];
 const ORCHESTRATOR_REFS: [&str; 3] = [
     "orchestrator_agent_ref",
@@ -344,6 +346,7 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         orchestrated(&out)?;
         captured(&out)?;
         checked_out(&out)?;
+        prompted(&out)?;
         if out
             .get("declared_run_ref")
             .is_some_and(|v| !v.as_str().is_some_and(declared_run_ref))
@@ -352,7 +355,13 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         }
     }
     for (k, v) in &out {
-        if !["schema_version", "commits", "overlap_count"].contains(&k.as_str())
+        if ![
+            "schema_version",
+            "commits",
+            "overlap_count",
+            "prompt_repeat",
+        ]
+        .contains(&k.as_str())
             && !v.as_str().is_some_and(token)
         {
             return Err("invalid_metadata".into());
@@ -426,6 +435,22 @@ fn captured(out: &Object) -> Result<()> {
             .is_some_and(|g| !matches!(g.as_str(), Some("reflog_rewritten" | "reflog_overflow")))
     {
         return Err("invalid_commits".into());
+    }
+    Ok(())
+}
+
+// Only a prompt has an origin, and only a later prompt of one turn is a repeat.
+fn prompted(out: &Object) -> Result<()> {
+    let origin = out.get("prompt_origin");
+    let repeat = out.get("prompt_repeat");
+    if origin.is_none() && repeat.is_none() {
+        return Ok(());
+    }
+    if out.get("event") != Some(&json!("UserPromptSubmit"))
+        || origin.is_some_and(|origin| origin != "harness")
+        || repeat.is_some_and(|n| !n.as_u64().is_some_and(|n| (2..=64).contains(&n)))
+    {
+        return Err("invalid_prompt_facts".into());
     }
     Ok(())
 }
