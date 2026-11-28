@@ -777,3 +777,96 @@ fn only_v2_rows_carry_pushes() {
     row["schema_version"] = 1.into();
     assert_eq!(frozen(&config, &row).unwrap().get("pushes"), None);
 }
+
+#[test]
+fn v2_a_failed_turn_names_its_error_and_a_switch_names_its_models() {
+    let config = installation();
+    let failed = on_event(
+        "StopFailure",
+        serde_json::json!({"stop_error": "rate_limit"}),
+    );
+    let wire = frozen(&config, &failed).unwrap();
+    assert_eq!(
+        (&wire["event"], &wire["stop_error"]),
+        (&"StopFailure".into(), &"rate_limit".into())
+    );
+    let switched = on_event(
+        "PostModelSwitch",
+        serde_json::json!({
+            "model": "claude-opus-5-5", "from_model": "claude-sonnet-5-5",
+            "switch_source": "user",
+        }),
+    );
+    let wire = frozen(&config, &switched).unwrap();
+    assert_eq!(wire["model"], "claude-opus-5-5");
+    assert_eq!(wire["from_model"], "claude-sonnet-5-5");
+    assert_eq!(wire["switch_source"], "user");
+    let denied = on_event("PermissionDenied", serde_json::json!({}));
+    assert_eq!(frozen(&config, &denied).unwrap()["tool_use_id"], "toolu_01");
+    for event in ["StopFailure", "PermissionDenied", "PostModelSwitch"] {
+        assert!(
+            frozen(&config, &on_event(event, serde_json::json!({}))).is_some(),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn v2_refuses_an_error_or_a_switch_on_another_event() {
+    let config = installation();
+    for (event, change) in [
+        ("Stop", serde_json::json!({"stop_error": "rate_limit"})),
+        (
+            "PostModelSwitch",
+            serde_json::json!({"stop_error": "rate_limit"}),
+        ),
+        (
+            "StopFailure",
+            serde_json::json!({"from_model": "claude-opus-5-5"}),
+        ),
+        ("SessionStart", serde_json::json!({"switch_source": "user"})),
+        (
+            "StopFailure",
+            serde_json::json!({"stop_error": "rate limit"}),
+        ),
+        ("StopFailure", serde_json::json!({"stop_error": 429})),
+        (
+            "PostModelSwitch",
+            serde_json::json!({"from_model": "claude-fable-5-2[1m]"}),
+        ),
+    ] {
+        assert!(
+            frozen(&config, &on_event(event, change.clone())).is_none(),
+            "{event} {change}"
+        );
+    }
+}
+
+#[test]
+fn v2_checkout_state_rides_on_a_failed_turn() {
+    let wire = frozen(&installation(), &at_checkout("StopFailure")).unwrap();
+    assert_eq!(wire["branch"], BRANCH);
+}
+
+#[test]
+fn only_v2_rows_carry_an_error_or_a_switch() {
+    let mut config = installation();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    for (event, change) in [
+        (
+            "StopFailure",
+            serde_json::json!({"stop_error": "rate_limit"}),
+        ),
+        (
+            "PostModelSwitch",
+            serde_json::json!({"from_model": "a", "switch_source": "user"}),
+        ),
+    ] {
+        let mut row = on_event(event, change);
+        row["schema_version"] = 1.into();
+        let wire = frozen(&config, &row).unwrap();
+        for field in ["stop_error", "from_model", "switch_source"] {
+            assert_eq!(wire.get(field), None, "{field}");
+        }
+    }
+}

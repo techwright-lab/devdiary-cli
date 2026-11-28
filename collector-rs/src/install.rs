@@ -1435,8 +1435,10 @@ fn dropped(reason: &str, n: u64, events: &[(&str, u64)]) -> String {
         }
     };
     let repeated = |event| match event {
-        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" => Some("a tool call"),
-        "UserPromptSubmit" | "Stop" | "Interrupt" => Some("a turn"),
+        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
+            Some("a tool call")
+        }
+        "UserPromptSubmit" | "Stop" | "StopFailure" | "Interrupt" => Some("a turn"),
         "SubagentStart" | "SubagentStop" => Some("a subagent"),
         _ => None,
     };

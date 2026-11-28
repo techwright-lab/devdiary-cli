@@ -102,6 +102,7 @@ class InstallationFixture:
         self.served_orchestrators = None
         for served in GATES:
             setattr(self, served, None)
+        self.served_events = None
         self.served_versions = [1, 2]
         owner = self
 
@@ -136,6 +137,8 @@ class InstallationFixture:
                     answer = getattr(owner, served)
                     if answer is not None and key in named:
                         reply[key] = answer
+                if owner.served_events is not None and "accepts_events" in named:
+                    reply["accepts_events"] = owner.served_events
                 self.reply(200, reply)
 
             def do_POST(self):
@@ -1742,6 +1745,148 @@ class ToolTimingHookTest(InstallationFixture, unittest.TestCase):
         self.connect()
         self.hook(self.main, event="PostToolUse", fields={"duration_ms": 5})
         self.assertEqual(self.timing(), [{}])
+
+
+NEW_EVENTS = ("StopFailure", "PermissionDenied", "PostModelSwitch")
+EVENT_FIELDS = {"stop_error", "model", "from_model", "switch_source"}
+
+
+class NewEventsHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self, events=NEW_EVENTS):
+        self.served_events = list(events)
+        self.connect()
+        self.sync()
+
+    def fire(self, event, number=1, **fields):
+        self.hook(self.main, tool_use_id=f"tool-{number}", event=event, fields=fields)
+
+    def fire_each(self):
+        self.fire("StopFailure", prompt_id="prompt-1", error="rate_limit")
+        self.fire("PermissionDenied", prompt_id="prompt-1")
+        self.fire(
+            "PostModelSwitch",
+            from_model="claude-sonnet-5-5",
+            to_model="claude-opus-5-5",
+            source="user",
+        )
+
+    def facts(self):
+        return [
+            (row["event"], {f: row[f] for f in EVENT_FIELDS if f in row})
+            for row in self.rows()
+        ]
+
+    def test_a_new_event_is_no_row_and_no_drop_until_the_reply_names_it(self):
+        self.connect()
+        self.fire_each()
+        self.served_events = []
+        self.sync()
+        self.fire_each()
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.drops(), {})
+
+    def test_each_named_event_is_a_row_with_its_facts(self):
+        self.accepted()
+        self.fire_each()
+        self.assertEqual(
+            self.facts(),
+            [
+                ("StopFailure", {"stop_error": "rate_limit"}),
+                ("PermissionDenied", {}),
+                (
+                    "PostModelSwitch",
+                    {
+                        "model": "claude-opus-5-5",
+                        "from_model": "claude-sonnet-5-5",
+                        "switch_source": "user",
+                    },
+                ),
+            ],
+        )
+        failed, denied, _ = self.rows()
+        self.assertEqual(failed["prompt_id"], "prompt-1")
+        self.assertEqual(
+            (denied["tool_name"], denied["tool_use_id"]), ("Bash", "tool-1")
+        )
+        self.assertEqual(self.drops(), {})
+
+    def test_only_the_named_events_are_rows(self):
+        self.accepted(["PostModelSwitch", "Notification", "AnEventOfALaterServer"])
+        self.fire_each()
+        self.assertEqual([event for event, _ in self.facts()], ["PostModelSwitch"])
+        self.assertEqual(self.drops(), {})
+
+    def test_a_value_the_wire_refuses_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        self.fire("StopFailure", prompt_id="prompt-1", error="rate limit")
+        self.fire("StopFailure", prompt_id="prompt-2", error=429)
+        self.fire(
+            "PostModelSwitch",
+            from_model="claude-fable-5-2[1m]",
+            to_model="claude-opus-5-5",
+            source=["user"],
+        )
+        self.assertEqual(
+            self.facts(),
+            [
+                ("StopFailure", {}),
+                ("StopFailure", {}),
+                ("PostModelSwitch", {"model": "claude-opus-5-5"}),
+            ],
+        )
+        self.assertEqual(self.drops(), {})
+
+    def test_other_events_carry_none_of_the_new_facts(self):
+        self.accepted()
+        fields = {"error": "rate_limit", "from_model": "a", "to_model": "b"}
+        for number, event in enumerate(EVENTS):
+            self.hook(
+                self.main, tool_use_id=f"tool-{number}", event=event, fields=fields
+            )
+        rows = self.rows()
+        self.assertEqual(len(rows), len(EVENTS))
+        for row in rows:
+            self.assertEqual(EVENT_FIELDS & row.keys(), set(), row["event"])
+
+    def test_a_second_failure_of_one_turn_is_a_conflict_and_not_a_second_row(self):
+        self.accepted()
+        for _ in range(2):
+            self.fire("StopFailure", prompt_id="prompt-1", error="server_error")
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(self.drops(), {"observation_conflict": 1})
+
+    def test_a_failed_turn_leaves_no_bracket_open_even_before_the_reply_names_it(
+        self,
+    ):
+        self.connect()
+        self.hook(self.main, tool_use_id="running", event="PreToolUse")
+        self.fire("StopFailure", prompt_id="prompt-1", error="server_error")
+        with sqlite3.connect(self.outbox / "collector-rust-v1.sqlite3") as db:
+            marks = db.execute("SELECT closed_at IS NOT NULL FROM bracket_marks")
+            self.assertEqual(marks.fetchall(), [(1,)])
+        self.assertEqual([row["event"] for row in self.rows()], ["PreToolUse"])
+
+    def test_a_failed_turn_names_the_checkout_once_the_scope_accepts_both(self):
+        self.served_checkout_state = True
+        self.accepted()
+        self.fire("StopFailure", prompt_id="prompt-1", error="rate_limit")
+        (row,) = self.rows()
+        self.assertEqual(
+            row["branch"], git("-C", self.main, "branch", "--show-current")
+        )
+        self.assertEqual(row["head_sha"], git("-C", self.main, "rev-parse", "HEAD"))
+
+    def test_the_wire_carries_the_events_until_a_reply_leaves_the_list_out(self):
+        self.accepted()
+        self.fire_each()
+        self.sync()
+        self.assertEqual(
+            [json.loads(raw)["event"] for raw in self.received], list(NEW_EVENTS)
+        )
+        self.served_events = None
+        self.sync()
+        self.fire("StopFailure", prompt_id="prompt-2", error="rate_limit")
+        self.assertEqual(self.rows(), [])
 
 
 class PushesHookTest(InstallationFixture, unittest.TestCase):

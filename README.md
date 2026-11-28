@@ -570,7 +570,7 @@ session and show one run once.
 The scope request lists the optional reply keys this collector understands:
 
 ```text
-DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes
+DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes, accepts_events
 ```
 
 The server must send an optional key only to a request that names it in that header.
@@ -675,6 +675,47 @@ With `accepts_tool_timing`:
 The hook leaves out a value that does not fit its rule and keeps the row. Codex rows carry
 none of these fields.
 
+### A failed turn, a denied tool call and a change of model
+
+`setup` and `upgrade` register three more Claude Code events, so a new registration has
+13 hook entries. `upgrade` shows the entries and asks before it writes them. A
+registration of an older release has 9 or 10 entries and keeps working until `upgrade`.
+
+| Event | When Claude Code sends it | What the row adds |
+| --- | --- | --- |
+| `StopFailure` | An API error ends a turn. No `Stop` follows. | `stop_error`: the hook's `error`, for example `rate_limit` or `server_error` |
+| `PermissionDenied` | Auto mode refuses a tool call. A refusal by the person, by a deny rule or by a `PreToolUse` hook does not send it. | `tool_name` and `tool_use_id`, as on a tool row. The hook's `reason` is not kept. |
+| `PostModelSwitch` | The model of the session changes, also when Claude Code changes it: a fallback, or the model restored on resume. | `model`: the hook's `to_model`. `from_model`. `switch_source`: the hook's `source`, one of `command`, `picker`, `sdk`, `auto`, `resume` |
+
+The scope key for events is a list, because a server learns events one at a time:
+
+```json
+{"accepts_events": ["StopFailure", "PermissionDenied", "PostModelSwitch"]}
+```
+
+- The hook sends one of these events only after a scope reply names it. Until then the
+  event is no row and no drop: `doctor` does not count it.
+- The hook ignores a name in the list that it does not know. A value that is not a list
+  of strings makes the reply invalid (`scope_refresh_invalid_response`).
+- A reply without the key, or without schema v2, turns the three events off. The outbox
+  refuses a row of an event that is off (`event_not_accepted`).
+- `StopFailure` is a turn's end. It carries the checkout state when `accepts_checkout_state`
+  is `true`. It also closes the commit brackets that the turn left open, and it does this
+  before the server accepts the event.
+- A value that does not match `[A-Za-z0-9_:./@+-]{1,200}` is left out and the row stays. A
+  model name with `[1m]` is such a value.
+- The second `StopFailure` of one turn has the ID of the first and is dropped as
+  `observation_conflict`. A `PostModelSwitch` row has a random ID.
+
+The field names and the meanings come from the Claude Code hooks reference, read on
+2026-11-29. No real session produced these three events during development. The
+reference says that `PostModelSwitch` needs Claude Code 2.1.251 or later. For another
+event, the reference says that Claude Code 2.1.331 opens each interactive session with
+the warning `Unknown hook event "<name>" was ignored` when a settings file names an event
+it does not know. So a Claude Code older than 2.1.251 can show that warning for
+`PostModelSwitch` at each start. This is not verified on an older Claude Code.
+Codex rows carry none of these events.
+
 ### Pushes of the checkout's branch
 
 A commit names work on this machine. A push names the branch on GitHub. With a `true`
@@ -733,7 +774,9 @@ and release builds run only `/bin/launchctl` on macOS; release builds run the fi
 
 `devdiary setup` registers `hook claude PLAN` (or `hook codex PLAN`). It accepts stock Claude command-hook stdin for SessionStart,
 UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest, Stop, SubagentStart,
-SubagentStop and SessionEnd, following `src/devdiary/observer_hook.py`. It uses
+SubagentStop and SessionEnd, following `src/devdiary/observer_hook.py`, and for StopFailure,
+PermissionDenied and PostModelSwitch (section "A failed turn, a denied tool call and a
+change of model"). It uses
 only the installation's Rust outbox, which the timer's `sync` delivers; it never invokes
 Python, reads a transcript, makes a network call, or reads provider credentials.
 

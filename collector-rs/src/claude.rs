@@ -30,7 +30,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub const EVENTS: [&str; 10] = [
+pub const EVENTS: [&str; 13] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
@@ -41,6 +41,9 @@ pub const EVENTS: [&str; 10] = [
     "SubagentStart",
     "SubagentStop",
     "SessionEnd",
+    "StopFailure",
+    "PermissionDenied",
+    "PostModelSwitch",
 ];
 const MAX_PLAN: usize = 65536;
 const DECLARED_RUN_ENV: &str = "DEVDIARY_RUN_REF";
@@ -762,13 +765,7 @@ fn load(plan_path: &Path) -> Result<Object> {
         }
     }
     let absent_hooks = p["absent_hooks"].as_bool().ok_or("invalid_plan")?;
-    if absent_hooks
-        && ![
-            vendor(&p)?.events().len(),
-            vendor(&p)?.events().len() - vendor(&p)?.added_later().len(),
-        ]
-        .contains(&absent.len())
-    {
+    if absent_hooks && !vendor(&p)?.registered().contains(&absent.len()) {
         return Err("invalid_plan".into());
     }
     Ok(p)
@@ -1139,7 +1136,7 @@ fn without(p: &Object, raw: &[u8]) -> Result<Vec<u8>> {
     ordered::render(&ordered, raw)
 }
 
-const HOOK_FIELDS: [&str; 16] = [
+const HOOK_FIELDS: [&str; 19] = [
     "hook_event_name",
     "session_id",
     "cwd",
@@ -1156,6 +1153,9 @@ const HOOK_FIELDS: [&str; 16] = [
     "effort",
     "duration_ms",
     "is_interrupt",
+    "error",
+    "from_model",
+    "to_model",
 ];
 /// The text Claude Code puts at the start of a prompt that it sends itself
 /// when background work reports back.
@@ -1392,8 +1392,13 @@ fn normalize(data: &Object, config: &Object, state: &Path) -> Result<(Object, Op
     {
         out.insert("reason".into(), data["reason"].clone());
     }
-    if (["PreToolUse", "PostToolUse", "PostToolUseFailure"].contains(&event)
-        || (vendor == Vendor::Codex && event == "PermissionRequest"))
+    const TOOL_EVENTS: [&str; 4] = [
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PermissionDenied",
+    ];
+    if (TOOL_EVENTS.contains(&event) || (vendor == Vendor::Codex && event == "PermissionRequest"))
         && data
             .get("tool_name")
             .and_then(Value::as_str)
@@ -1401,9 +1406,28 @@ fn normalize(data: &Object, config: &Object, state: &Path) -> Result<(Object, Op
     {
         out.insert("tool_name".into(), data["tool_name"].clone());
     }
+    // A model's name can hold a character the wire refuses; the row then
+    // says only that the model changed.
+    let named = |key: &str| data.get(key).filter(|v| v.as_str().is_some_and(token));
+    let renamed: &[(&str, &str)] = match event {
+        "StopFailure" => &[("stop_error", "error")],
+        "PostModelSwitch" => &[
+            ("model", "to_model"),
+            ("from_model", "from_model"),
+            ("switch_source", "source"),
+        ],
+        _ => &[],
+    };
+    for (field, key) in renamed {
+        if let Some(value) = named(key) {
+            out.insert((*field).into(), value.clone());
+        }
+    }
     let identity = match event {
-        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" => out.get("tool_use_id").cloned(),
-        "UserPromptSubmit" | "Stop" | "Interrupt" => out.get(turn_key).cloned(),
+        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
+            out.get("tool_use_id").cloned()
+        }
+        "UserPromptSubmit" | "Stop" | "StopFailure" | "Interrupt" => out.get(turn_key).cloned(),
         "SubagentStart" | "SubagentStop" if vendor == Vendor::Codex => out
             .get("agent_id")
             .zip(out.get("turn_id"))
@@ -1596,8 +1620,14 @@ fn pushes(store: &Store, row: &mut Object, gitdir: &Path, opened: i64, closed: i
 }
 // Read where a session or a turn starts or ends: a branch can change between them.
 fn checkout_state(store: &Store, row: &mut Object, gitdir: &Path) -> Result<()> {
-    let boundary =
-        ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"].contains(&text(row, "event")?);
+    const BOUNDARIES: [&str; 5] = [
+        "SessionStart",
+        "UserPromptSubmit",
+        "Stop",
+        "StopFailure",
+        "SessionEnd",
+    ];
+    let boundary = BOUNDARIES.contains(&text(row, "event")?);
     if !boundary || !store.accepts(&CHECKOUT_STATE)? {
         return Ok(());
     }
@@ -1753,6 +1783,11 @@ fn capture(plan_path: &Path, p: &Object, state: &Path, data: &Object) -> Result<
     let Some((mut row, gitdir)) = normalized else {
         return store.self_test(session);
     };
+    // The server gives a new event its meaning before the hook sends one.
+    // Until then the event is not a row and not a drop.
+    if !store.accepts_event(text(&row, "event")?)? {
+        return release(&store, &row);
+    }
     if store.accepts(&DECLARED_RUN)?
         && let Some(run) = declared_run()
     {
@@ -1765,12 +1800,24 @@ fn capture(plan_path: &Path, p: &Object, state: &Path, data: &Object) -> Result<
     prompt_facts(&store, &mut row, data)?;
     session_mode(&store, &mut row, data)?;
     tool_timing(&store, &mut row, data)?;
-    if ["UserPromptSubmit", "Stop", "SessionEnd", "Interrupt"].contains(&text(&row, "event")?) {
-        store.release_brackets(text(&row, "session_id")?, nanos_now()?)?;
-    }
+    release(&store, &row)?;
     // A racing duplicate has the same UUID but a new observation timestamp.
     // The store's conflict refusal keeps the first observation unrewritten.
     store.collect(&serde_json::to_vec(&row)?)
+}
+// No tool call of a turn is still running where the turn starts or ends.
+fn release(store: &Store, row: &Object) -> Result<()> {
+    const TURN_EDGES: [&str; 5] = [
+        "UserPromptSubmit",
+        "Stop",
+        "StopFailure",
+        "SessionEnd",
+        "Interrupt",
+    ];
+    if TURN_EDGES.contains(&text(row, "event")?) {
+        store.release_brackets(text(row, "session_id")?, nanos_now()?)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2009,6 +2056,31 @@ mod recovery_tests {
         assert_eq!(fs::read(&path).unwrap(), b"{\"model\":\"before\"}");
         assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
         assert!(!backup.exists());
+    }
+
+    #[test]
+    fn a_plan_of_an_older_release_names_fewer_events_and_still_loads() {
+        let (_dir, plan) = fixture(json!({}));
+        let written = load(&plan).unwrap();
+        assert_eq!(written["absent_events"].as_array().unwrap().len(), 13);
+        let later = Vendor::Claude.added_later();
+        let first: Vec<_> = EVENTS.iter().filter(|e| !later.contains(e)).collect();
+        let with = |more: &[&str]| {
+            let mut p = written.clone();
+            let events: Vec<_> = first
+                .iter()
+                .map(|e| **e)
+                .chain(more.iter().copied())
+                .collect();
+            p.insert("absent_events".into(), json!(events));
+            fs::write(&plan, serde_json::to_vec(&p).unwrap()).unwrap();
+            load(&plan).map(|_| ())
+        };
+        assert!(with(&[]).is_ok(), "0.4: 9 events");
+        assert!(with(&["PermissionRequest"]).is_ok(), "0.6: 10 events");
+        assert!(with(&["PermissionRequest", "StopFailure"]).is_err());
+        assert!(with(&["PermissionRequest", "StopFailure", "PermissionDenied"]).is_err());
+        assert!(with(later).is_ok());
     }
 
     #[test]

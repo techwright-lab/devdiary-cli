@@ -247,7 +247,7 @@ const V1_FIELDS: [&str; 17] = [
     "source",
     "reason",
 ];
-const V2_FIELDS: [&str; 21] = [
+const V2_FIELDS: [&str; 24] = [
     "repository_ref",
     "declared_run_ref",
     "orchestrator",
@@ -269,6 +269,9 @@ const V2_FIELDS: [&str; 21] = [
     "duration_ms",
     "interrupted",
     "pushes",
+    "stop_error",
+    "from_model",
+    "switch_source",
 ];
 // Every other wire value is a token.
 const NOT_TOKENS: [&str; 8] = [
@@ -372,6 +375,7 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         prompted(&out)?;
         timed(&out)?;
         pushed(&out)?;
+        ended_or_switched(&out)?;
         if out
             .get("declared_run_ref")
             .is_some_and(|v| !v.as_str().is_some_and(declared_run_ref))
@@ -445,6 +449,20 @@ fn captured(out: &Object) -> Result<()> {
             .is_some_and(|g| !matches!(g.as_str(), Some("reflog_rewritten" | "reflog_overflow")))
     {
         return Err("invalid_commits".into());
+    }
+    Ok(())
+}
+
+// A turn that an error ended names the error. A change of model names the
+// model before it and what made the change.
+fn ended_or_switched(out: &Object) -> Result<()> {
+    let event = out.get("event").and_then(Value::as_str);
+    let switched = ["from_model", "switch_source"];
+    if (out.contains_key("stop_error") && event != Some("StopFailure"))
+        || (switched.iter().any(|field| out.contains_key(*field))
+            && event != Some("PostModelSwitch"))
+    {
+        return Err("invalid_event_facts".into());
     }
     Ok(())
 }
@@ -553,7 +571,7 @@ fn checked_out(out: &Object) -> Result<()> {
     }
     let boundary = matches!(
         out.get("event").and_then(Value::as_str),
-        Some("SessionStart" | "UserPromptSubmit" | "Stop" | "SessionEnd")
+        Some("SessionStart" | "UserPromptSubmit" | "Stop" | "StopFailure" | "SessionEnd")
     );
     let valid = rules.iter().all(|(field, rule)| {
         out.get(*field)

@@ -63,6 +63,11 @@ pub(crate) const PUSHES: Gate = Gate {
     fields: &["pushes"],
     refusal: "pushes_not_accepted",
 };
+/// The scope key whose answer is a list: the server learns events one at a
+/// time. The hook sends each of these events only after the list names it.
+const EVENTS_KEY: &str = "accepts_events";
+pub(crate) const GATED_EVENTS: [&str; 3] = ["StopFailure", "PermissionDenied", "PostModelSwitch"];
+const MAX_EVENT_NAMES: usize = 64;
 const GATES: [&Gate; 6] = [
     &DECLARED_RUN,
     &CHECKOUT_STATE,
@@ -374,11 +379,26 @@ impl Store {
             .optional()?
             .is_some())
     }
-    fn note_accepted(&self, keys: &[&str]) -> Result<()> {
+    /// An event that needs no answer is always accepted.
+    pub(crate) fn accepts_event(&self, event: &str) -> Result<bool> {
+        if !GATED_EVENTS.contains(&event) {
+            return Ok(true);
+        }
+        Ok(self
+            .db
+            .query_row(
+                "SELECT 1 FROM accepted_keys WHERE key=?",
+                [event_key(event)],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+    fn note_accepted<K: AsRef<str>>(&self, keys: &[K]) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
         tx.execute("DELETE FROM accepted_keys", [])?;
         for key in keys {
-            tx.execute("INSERT INTO accepted_keys(key) VALUES(?)", [key])?;
+            tx.execute("INSERT INTO accepted_keys(key) VALUES(?)", [key.as_ref()])?;
         }
         tx.commit()?;
         Ok(())
@@ -390,6 +410,9 @@ impl Store {
             if gate.fields.iter().any(|field| parsed.contains_key(*field)) && !self.accepts(gate)? {
                 return Err(gate.refusal.into());
             }
+        }
+        if !self.accepts_event(crate::text(&parsed, "event")?)? {
+            return Err("event_not_accepted".into());
         }
         if crate::text(&parsed, "session_id")?.starts_with(crate::claude::SELF_TEST) {
             return Err("reserved_session".into());
@@ -860,7 +883,7 @@ fn refresh_scope(
         .get(url)
         .bearer_auth(key)
         .header("Accept", "application/json")
-        .header(SCOPE_KEYS_HEADER, GATES.map(|gate| gate.key).join(", "))
+        .header(SCOPE_KEYS_HEADER, scope_keys())
         .send()
     else {
         return Ok(Some("scope_refresh_network_failure"));
@@ -916,10 +939,28 @@ fn refresh_scope(
     }
     Ok(refused.then_some(OFFER_REFUSED))
 }
+fn scope_keys() -> String {
+    let keys = GATES.iter().map(|gate| gate.key).chain([EVENTS_KEY]);
+    keys.collect::<Vec<_>>().join(", ")
+}
+fn event_key(event: &str) -> String {
+    format!("{EVENTS_KEY}:{event}")
+}
+// A name this build does not know is another build's event.
+fn accepted_events(answer: &serde_json::Value) -> Option<Vec<&'static str>> {
+    let names = answer.as_array().filter(|n| n.len() <= MAX_EVENT_NAMES)?;
+    let names: Vec<&str> = names.iter().map(|n| n.as_str()).collect::<Option<_>>()?;
+    Some(
+        GATED_EVENTS
+            .into_iter()
+            .filter(|event| names.contains(event))
+            .collect(),
+    )
+}
 struct ScopeReply {
     refs: Vec<String>,
     offer: Option<serde_json::Value>,
-    accepted: Vec<&'static str>,
+    accepted: Vec<String>,
 }
 fn scope_reply(raw: &[u8], config: &Object) -> Result<ScopeReply> {
     serde_json::from_slice::<crate::claude::UniqueKeys>(raw)?;
@@ -936,9 +977,11 @@ fn scope_reply(raw: &[u8], config: &Object) -> Result<ScopeReply> {
         .iter()
         .filter_map(|gate| doc.get(gate.key).map(|answer| (gate.key, answer)))
         .collect();
-    let optional = usize::from(offer.is_some()) + answers.len();
+    let events = doc.get(EVENTS_KEY).map(accepted_events);
+    let optional = usize::from(offer.is_some()) + answers.len() + usize::from(events.is_some());
     if doc.len() != keys.len() + optional
         || answers.iter().any(|(_, answer)| !answer.is_boolean())
+        || events.as_ref().is_some_and(|events| events.is_none())
         || keys.iter().any(|k| !doc.contains_key(*k))
         || doc["schema_version"] != serde_json::json!(1)
         || doc.get("collector_ref") != config.get("collector_ref")
@@ -955,8 +998,10 @@ fn scope_reply(raw: &[u8], config: &Object) -> Result<ScopeReply> {
         offer,
         accepted: answers
             .iter()
-            .filter(|(_, answer)| v2 && **answer == serde_json::Value::Bool(true))
-            .map(|(key, _)| *key)
+            .filter(|(_, answer)| **answer == serde_json::Value::Bool(true))
+            .map(|(key, _)| (*key).to_owned())
+            .chain(events.flatten().into_iter().flatten().map(event_key))
+            .filter(|_| v2)
             .collect(),
     })
 }
@@ -1062,6 +1107,64 @@ mod tests {
         }
     }
     const MARK: Mark = Mark { offset: 7, ino: 9 };
+
+    #[test]
+    fn a_new_event_is_accepted_only_after_the_reply_names_it() {
+        let (_dir, mut store) = store();
+        for event in GATED_EVENTS {
+            assert!(!store.accepts_event(event).unwrap(), "{event}");
+        }
+        assert!(store.accepts_event("Stop").unwrap());
+        store
+            .note_accepted(&[event_key("StopFailure"), DECLARED_RUN.key.to_owned()])
+            .unwrap();
+        assert!(store.accepts_event("StopFailure").unwrap());
+        assert!(!store.accepts_event("PermissionDenied").unwrap());
+        assert!(store.accepts(&DECLARED_RUN).unwrap());
+
+        let mut row = crate::object(include_bytes!(
+            "../tests/fixtures/local-observation-v2.json"
+        ))
+        .unwrap();
+        for field in ["commits", "overlap_count", "tool_name", "tool_use_id"] {
+            row.remove(field);
+        }
+        for (event, result) in [
+            ("PostModelSwitch", Err("event_not_accepted")),
+            ("StopFailure", Ok(())),
+        ] {
+            row.insert("event".into(), event.into());
+            let collected = store.collect(&serde_json::to_vec(&row).unwrap());
+            assert_eq!(
+                collected.map_err(|e| e.to_string()),
+                result.map_err(str::to_owned)
+            );
+        }
+    }
+
+    #[test]
+    fn the_list_of_events_keeps_only_the_names_this_build_knows() {
+        let known = |answer| accepted_events(&answer);
+        assert_eq!(known(serde_json::json!([])), Some(vec![]));
+        assert_eq!(
+            known(serde_json::json!([
+                "Notification",
+                "PostModelSwitch",
+                "StopFailure",
+                "Stop"
+            ])),
+            Some(vec!["StopFailure", "PostModelSwitch"])
+        );
+        for bad in [
+            serde_json::json!(true),
+            serde_json::json!("StopFailure"),
+            serde_json::json!(["StopFailure", 7]),
+            serde_json::json!({"StopFailure": true}),
+            serde_json::json!(vec!["StopFailure"; MAX_EVENT_NAMES + 1]),
+        ] {
+            assert_eq!(known(bad.clone()), None, "{bad}");
+        }
+    }
 
     #[test]
     fn a_bracket_tells_when_it_opened_only_while_it_is_open() {
