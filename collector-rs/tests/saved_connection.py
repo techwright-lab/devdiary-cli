@@ -16,6 +16,19 @@ case "$*" in
   *is-active*) echo active ;;
 esac
 """
+# Remembers which agents are loaded. Bootout of an agent that is not loaded
+# fails, as launchctl's does.
+FAKE_LAUNCHCTL = """#!/bin/sh
+dir="$(dirname "$0")"
+case "$1" in
+  print)
+    case "$2" in
+      gui/*/*) test -e "$dir/loaded-${2##*/}" ;;
+    esac ;;
+  bootstrap) : > "$dir/loaded-$(basename "$3" .plist)" ;;
+  bootout) rm "$dir/loaded-${2##*/}" 2>/dev/null || exit 3 ;;
+esac
+"""
 
 
 def save(
@@ -58,11 +71,13 @@ def save(
 
 
 def environment(root, home, base=None):
-    """HOME, a unit folder and a fake systemctl under `root`, and no wait for a first session."""
+    """HOME, a unit folder and a fake scheduler under `root`, and no wait for a first session."""
     systemctl = Path(root) / "bin/systemctl"
+    launchctl = Path(root) / "bin/launchctl"
     systemctl.parent.mkdir(exist_ok=True)
-    systemctl.write_text(FAKE_SYSTEMCTL)
-    systemctl.chmod(0o700)
+    for path, script in ((systemctl, FAKE_SYSTEMCTL), (launchctl, FAKE_LAUNCHCTL)):
+        path.write_text(script)
+        path.chmod(0o700)
     base = terminal.local_browser(os.environ if base is None else base)
     return {
         **isolation.inherited(base),
@@ -70,4 +85,5 @@ def environment(root, home, base=None):
         "DEVDIARY_DEBUG_FIRST_SESSION_WAIT": "0",
         "XDG_CONFIG_HOME": str(Path(root) / "config"),
         "DEVDIARY_COLLECTOR_SYSTEMCTL": str(systemctl),
+        isolation.LAUNCHCTL: str(launchctl),
     }

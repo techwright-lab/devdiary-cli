@@ -1,4 +1,5 @@
-"""Keeps every harness off the real ~/.claude and ~/.codex.
+"""Keeps every harness off the real ~/.claude and ~/.codex, and off the
+person's launch agents.
 
 Before #68, `install_test.py` passed CODEX_HOME through from the caller, and a
 run with it set wrote DevDiary hooks into the real Codex hooks file. A test
@@ -11,6 +12,12 @@ home folder does not start.
 The live qualification scripts read the vendor login from the real home on
 purpose, so they do not call `guard()`; they pass each environment they build
 through `checked()` instead.
+
+A temporary HOME does not move launchd: `launchctl bootstrap gui/<uid>` loads
+an agent into the person's own login session, under the label of their real
+sync job. A debug collector runs the launchctl that `LAUNCHCTL` names, so
+`guard()` names one that refuses. A harness that runs setup on macOS brings a
+fake of its own.
 """
 
 import atexit
@@ -23,6 +30,8 @@ from pathlib import Path
 
 # The variables that tell a harness, or DevDiary, where its settings live.
 NAMES = ("HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR")
+LAUNCHCTL = "DEVDIARY_COLLECTOR_LAUNCHCTL"
+REFUSING_LAUNCHCTL = "/usr/bin/false"
 
 
 class RealHome(RuntimeError):
@@ -86,4 +95,5 @@ def guard():
     home = tempfile.mkdtemp(prefix="harness-home-")
     atexit.register(shutil.rmtree, home, ignore_errors=True)
     os.environ["HOME"] = home
+    os.environ.setdefault(LAUNCHCTL, REFUSING_LAUNCHCTL)
     subprocess.Popen = Guarded
