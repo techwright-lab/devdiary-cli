@@ -81,6 +81,7 @@ GATES = {
     "served_prompt_facts": "accepts_prompt_origin",
     "served_session_mode": "accepts_session_mode",
     "served_tool_timing": "accepts_tool_timing",
+    "served_pushes": "accepts_pushes",
 }
 
 
@@ -1741,6 +1742,148 @@ class ToolTimingHookTest(InstallationFixture, unittest.TestCase):
         self.connect()
         self.hook(self.main, event="PostToolUse", fields={"duration_ms": 5})
         self.assertEqual(self.timing(), [{}])
+
+
+class PushesHookTest(InstallationFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        # The fetch URL names the GitHub repository; a push goes to a local one.
+        self.remote = self.root / "remote.git"
+        git("init", "-q", "--bare", self.remote)
+        git("-C", self.main, "config", "remote.origin.pushurl", self.remote)
+        self.branch = git("-C", self.main, "branch", "--show-current")
+
+    def accepted(self):
+        self.served_pushes = True
+        self.connect()
+        self.sync()
+
+    def call(self, cwd, tool_use_id, action, **hook):
+        self.hook(cwd, tool_use_id, event="PreToolUse", **hook)
+        action()
+        self.hook(cwd, tool_use_id, **hook)
+        return self.rows()[-1]
+
+    def push(self, cwd=None, target="HEAD"):
+        git("-C", cwd or self.main, "push", "-q", "-u", "origin", target)
+
+    def head(self, cwd=None):
+        return git("-C", cwd or self.main, "rev-parse", "HEAD")
+
+    def age(self, branch):
+        # A reflog has no finer time than a second, so a test moves a push back.
+        log = self.main / ".git/logs/refs/remotes/origin" / branch
+        older = re.sub(
+            rb" (\d+) ([+-]\d{4})\t",
+            lambda m: b" %d %s\t" % (int(m[1]) - 5, m[2]),
+            log.read_bytes(),
+        )
+        self.assertNotEqual(older, log.read_bytes())
+        log.write_bytes(older)
+
+    def test_a_push_of_the_checkout_s_branch_rides_on_the_row_that_closes_the_call(
+        self,
+    ):
+        self.accepted()
+        row = self.call(self.main, "push", self.push)
+        self.assertEqual(row["pushes"], [{"branch": self.branch, "sha": self.head()}])
+        opened, closed = self.rows()
+        self.assertNotIn("pushes", opened)
+        self.assertNotIn("commits", closed)
+        self.assertEqual(self.drops(), {})
+
+    def test_a_commit_and_its_push_in_one_call_ride_together(self):
+        self.accepted()
+
+        def both():
+            git("-C", self.main, "commit", "-q", "--allow-empty", "-m", "next")
+            self.push()
+
+        row = self.call(self.main, "both", both)
+        head = self.head()
+        self.assertEqual(row["commits"], [head])
+        self.assertEqual(row["pushes"], [{"branch": self.branch, "sha": head}])
+
+    def test_a_push_to_another_name_is_found_by_the_saved_upstream(self):
+        self.accepted()
+        git("-C", self.main, "checkout", "-q", "-b", "local/topic")
+        row = self.call(self.main, "push", lambda: self.push(target="HEAD:feat/login"))
+        self.assertEqual(row["pushes"], [{"branch": "feat/login", "sha": self.head()}])
+
+    def test_a_push_of_the_branch_this_one_started_from_is_not_this_call_s_push(
+        self,
+    ):
+        # `git worktree add -b side origin/<branch>` saves that branch as the
+        # upstream of `side`. Its own checkout pushes it during this call.
+        self.accepted()
+        self.push()
+        self.age(self.branch)
+        tree = self.root / "tree"
+        start = f"origin/{self.branch}"
+        git("-C", self.main, "worktree", "add", "-q", "-b", "side", tree, start)
+        git("-C", tree, "commit", "-q", "--allow-empty", "-m", "side work")
+
+        def elsewhere():
+            git("-C", self.main, "commit", "-q", "--allow-empty", "-m", "next")
+            self.push()
+
+        row = self.call(tree, "side-call", elsewhere)
+        pushed = git("-C", tree, "rev-parse", f"origin/{self.branch}")
+        self.assertEqual(pushed, self.head())
+        self.assertNotEqual(pushed, self.head(tree))
+        self.assertNotIn("pushes", row)
+
+    def test_a_push_from_before_the_call_is_not_this_call_s_push(self):
+        self.accepted()
+        self.push()
+        self.age(self.branch)
+        row = self.call(self.main, "later", lambda: None)
+        self.assertNotIn("pushes", row)
+
+    def test_another_checkout_s_push_is_not_this_call_s_push(self):
+        self.accepted()
+        tree = self.root / "tree"
+        git("-C", self.main, "worktree", "add", "-q", "-b", "side", tree)
+        row = self.call(self.main, "main-call", lambda: self.push(tree))
+        self.assertNotIn("pushes", row)
+        self.age("side")
+        row = self.call(tree, "side-call", lambda: self.push(tree, "HEAD:side-2"))
+        self.assertEqual(
+            row["pushes"],
+            [{"branch": "side-2", "sha": self.head(tree)}],
+        )
+
+    def test_a_call_of_another_tool_carries_no_push(self):
+        self.accepted()
+        row = self.call(self.main, "edit", self.push, tool="Edit")
+        self.assertNotIn("pushes", row)
+
+    def test_a_branch_name_the_wire_refuses_sends_no_push_and_the_row_stays(self):
+        self.accepted()
+        git("-C", self.main, "checkout", "-q", "-b", "fix/#12")
+        row = self.call(self.main, "push", self.push)
+        self.assertNotIn("pushes", row)
+        self.assertEqual(self.drops(), {})
+
+    def test_the_wire_carries_the_push(self):
+        self.accepted()
+        self.call(self.main, "push", self.push)
+        self.sync()
+        sent = [json.loads(raw) for raw in self.received]
+        self.assertEqual(
+            [row.get("pushes") for row in sent],
+            [None, [{"branch": self.branch, "sha": self.head()}]],
+        )
+
+    def test_no_row_carries_a_push_until_a_refresh_says_true(self):
+        self.connect()
+        row = self.call(self.main, "first", self.push)
+        self.assertNotIn("pushes", row)
+        self.served_pushes = False
+        self.sync()
+        git("-C", self.main, "commit", "-q", "--allow-empty", "-m", "next")
+        row = self.call(self.main, "second", self.push)
+        self.assertNotIn("pushes", row)
 
 
 PROMPT_FIELDS = {"prompt_origin", "prompt_repeat"}

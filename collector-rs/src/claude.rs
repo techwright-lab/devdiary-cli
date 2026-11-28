@@ -13,7 +13,7 @@ use crate::{
     ordered::{self, Json},
     reflog::{self, Appended},
     store::{
-        Bracket, CHECKOUT_STATE, DECLARED_RUN, FINGERPRINT, PROMPT_FACTS, SESSION_MODE,
+        Bracket, CHECKOUT_STATE, DECLARED_RUN, FINGERPRINT, PROMPT_FACTS, PUSHES, SESSION_MODE,
         SETTINGS_LOCK, Store, TOOL_TIMING, create_private, owner_writable, private,
     },
     text, token,
@@ -1552,11 +1552,45 @@ fn bracket(store: &Store, state: &Path, row: &mut Object, gitdir: &Path) -> Resu
             }
         }
         "PostToolUse" | "PostToolUseFailure" => {
+            let opened = store.bracket_opened(&call)?;
             if let Some((mark, overlap)) = store.close_bracket(&call, at)? {
                 linked(state, row, reflog::appended(gitdir, mark), overlap);
+                if let Some(opened) = opened {
+                    pushes(store, row, gitdir, opened, at)?;
+                }
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+// Only a push of the checkout's own branch is read, to the remote that names
+// the repository. Another checkout cannot have this branch, so its push during
+// the call goes elsewhere. A saved upstream can be a shared branch, such as
+// the one this branch started from, so there only a push of HEAD is this call's.
+fn pushes(store: &Store, row: &mut Object, gitdir: &Path, opened: i64, closed: i64) -> Result<()> {
+    const SECOND: i64 = 1_000_000_000;
+    if !row.contains_key("repository_ref") || !store.accepts(&PUSHES)? {
+        return Ok(());
+    }
+    let checkout::Head {
+        branch: Some(local),
+        commit,
+    } = checkout::head(gitdir)
+    else {
+        return Ok(());
+    };
+    let (since, until) = (opened.div_euclid(SECOND), closed.div_euclid(SECOND));
+    let mut found = Vec::<Value>::new();
+    for (branch, log) in checkout::push_logs(gitdir, &local) {
+        for sha in reflog::pushed(&log, since, until) {
+            if branch == local || Some(&sha) == commit.as_ref() {
+                found.push(json!({"branch": branch, "sha": sha}));
+            }
+        }
+    }
+    if !found.is_empty() {
+        row.insert("pushes".into(), found.into());
     }
     Ok(())
 }

@@ -116,7 +116,63 @@ fn stray_git_dir(dotgit: &Path) -> bool {
 
 fn repository(gitdir: &Path) -> Option<String> {
     let common = common_dir(gitdir)?;
-    remote(regular(&common.join("config"))?)
+    Some(remote(regular(&common.join("config"))?)?.1)
+}
+
+/// The remote branches a push of this checkout's own branch updates, each with
+/// the path of its reflog: the branch of the same name, and then the upstream
+/// that `git push -u` saved. Only the remote that names the repository is
+/// read, so a push to another remote is absent.
+pub fn push_logs(gitdir: &Path, local: &str) -> Vec<(String, PathBuf)> {
+    let found = || {
+        let common = common_dir(gitdir)?;
+        let config = common.join("config");
+        let (name, _) = remote(regular(&config)?)?;
+        if !ref_path(&name) {
+            return None;
+        }
+        let mut branches = vec![local.to_owned()];
+        if let Some(other) = upstream(regular(&config)?, &name, local)
+            && other != local
+            && crate::branch_name(&other)
+            && ref_path(&other)
+        {
+            branches.push(other);
+        }
+        let logs = common.join("logs/refs/remotes").join(&name);
+        let logs = branches.into_iter().map(|b| (b.clone(), logs.join(&b)));
+        Some(logs.collect())
+    };
+    found().unwrap_or_default()
+}
+
+// A later value of a key wins, as it does in git.
+fn upstream(config: File, remote: &str, branch: &str) -> Option<String> {
+    let (mut inside, mut on_remote, mut merge) = (false, false, None);
+    for line in BufReader::new(config.take(MAX_CONFIG))
+        .split(b'\n')
+        .map_while(|line| line.ok())
+    {
+        let text = String::from_utf8_lossy(&line);
+        let text = text.trim();
+        if let Some(header) = text.strip_prefix('[') {
+            inside = subsection(header, "branch").as_deref() == Some(branch);
+            continue;
+        }
+        let Some((key, value)) = text.split_once('=').filter(|_| inside) else {
+            continue;
+        };
+        match key.trim().to_ascii_lowercase().as_str() {
+            "remote" => on_remote = config_value(value) == remote,
+            "merge" => {
+                merge = config_value(value)
+                    .strip_prefix("refs/heads/")
+                    .map(str::to_owned)
+            }
+            _ => {}
+        }
+    }
+    merge.filter(|_| on_remote)
 }
 
 fn git_dir(dir: &Path) -> Option<PathBuf> {
@@ -165,7 +221,8 @@ fn read(path: &Path, limit: u64) -> Option<Vec<u8>> {
 }
 
 // Origin wins; otherwise exactly one remote may name a GitHub repository.
-fn remote(config: File) -> Option<String> {
+// The answer is the remote's name and its repository.
+fn remote(config: File) -> Option<(String, String)> {
     let mut reader = BufReader::new(config.take(MAX_CONFIG + 1));
     let (mut section, mut urls, mut line, mut total) = (None, Vec::new(), Vec::new(), 0);
     loop {
@@ -187,20 +244,20 @@ fn remote(config: File) -> Option<String> {
         if name == "origin"
             && let Ok(found) = github_remote(&url)
         {
-            return Some(found);
+            return Some((name, found));
         }
         urls.push((name, url));
     }
-    let github: Vec<_> = urls
-        .iter()
-        .filter_map(|(_, url)| github_remote(url).ok())
-        .collect();
-    (github.len() == 1).then(|| github[0].clone())
+    let mut github = urls
+        .into_iter()
+        .filter_map(|(name, url)| Some((name, github_remote(&url).ok()?)));
+    let found = github.next()?;
+    github.next().is_none().then_some(found)
 }
 
 fn remote_url(line: &str, section: &mut Option<String>) -> Option<(String, String)> {
     if let Some(header) = line.strip_prefix('[') {
-        *section = remote_name(header);
+        *section = subsection(header, "remote");
         return None;
     }
     let name = section.as_ref()?;
@@ -223,10 +280,10 @@ fn config_value(raw: &str) -> String {
     value.trim().to_owned()
 }
 
-fn remote_name(header: &str) -> Option<String> {
+fn subsection(header: &str, kind: &str) -> Option<String> {
     let header = header.split(']').next()?.trim();
-    let (kind, rest) = header.split_once(char::is_whitespace)?;
-    if !kind.eq_ignore_ascii_case("remote") {
+    let (found, rest) = header.split_once(char::is_whitespace)?;
+    if !found.eq_ignore_ascii_case(kind) {
         return None;
     }
     let name = rest.trim().strip_prefix('"')?.strip_suffix('"')?;
@@ -378,6 +435,98 @@ mod tests {
         let file = common.join("refs/heads").join(name);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, format!("{sha}\n")).unwrap();
+    }
+
+    fn logs(gitdir: &Path) -> Vec<(String, PathBuf)> {
+        let root = common_dir(gitdir).unwrap().join("logs/refs/remotes");
+        push_logs(gitdir, &head(gitdir).branch.unwrap())
+            .into_iter()
+            .map(|(branch, log)| (branch, log.strip_prefix(&root).unwrap().to_path_buf()))
+            .collect()
+    }
+    fn tracking(branch: &str, remote: &str, merge: &str) -> String {
+        format!("[branch \"{branch}\"]\n\tremote = {remote}\n\tmerge = {merge}\n")
+    }
+
+    #[test]
+    fn a_push_is_looked_for_on_the_same_name_and_on_the_saved_upstream() {
+        let dir = crate::tempdir();
+        let gitdir = repo(dir.path(), "git@github.com:acme/demo.git").join(".git");
+        on_branch(&gitdir, "local/topic");
+        let same = (
+            "local/topic".to_owned(),
+            PathBuf::from("origin/local/topic"),
+        );
+        assert_eq!(logs(&gitdir), vec![same.clone()]);
+
+        let base = origin("git@github.com:acme/demo.git");
+        let other = tracking("other", "origin", "refs/heads/not-this-branch");
+        for (saved, found) in [
+            (
+                tracking("local/topic", "origin", "refs/heads/feat/login"),
+                Some("feat/login"),
+            ),
+            (
+                tracking("local/topic", "origin", "refs/heads/local/topic"),
+                None,
+            ),
+            (
+                tracking("local/topic", "fork", "refs/heads/feat/login"),
+                None,
+            ),
+            (tracking("local/topic", "origin", "refs/tags/v1"), None),
+            (tracking("local/topic", "origin", "refs/heads/a b"), None),
+            (
+                tracking("local/topic", "origin", "refs/heads/../../HEAD"),
+                None,
+            ),
+        ] {
+            config(&gitdir, &format!("{base}{other}{saved}"));
+            let mut expected = vec![same.clone()];
+            if let Some(name) = found {
+                expected.push((name.to_owned(), Path::new("origin").join(name)));
+            }
+            assert_eq!(logs(&gitdir), expected, "{saved}");
+        }
+        let twice = [
+            tracking("local/topic", "fork", "refs/heads/old"),
+            tracking("local/topic", "origin", "refs/heads/feat/login"),
+        ];
+        config(&gitdir, &format!("{base}{}", twice.concat()));
+        assert_eq!(logs(&gitdir)[1].0, "feat/login");
+    }
+
+    #[test]
+    fn a_push_is_looked_for_only_on_the_remote_that_names_the_repository() {
+        let dir = crate::tempdir();
+        let gitdir = dir.path().join("r/.git");
+        let fork = "[remote \"upstream\"]\n\turl = git@github.com:acme/demo.git\n";
+        let mirror = "[remote \"origin\"]\n\turl = https://gitlab.com/acme/demo.git\n";
+        config(&gitdir, &format!("{mirror}{fork}"));
+        on_branch(&gitdir, "main");
+        assert_eq!(
+            logs(&gitdir),
+            vec![("main".into(), PathBuf::from("upstream/main"))]
+        );
+        config(&gitdir, mirror);
+        assert_eq!(push_logs(&gitdir, "main"), Vec::new());
+    }
+
+    #[test]
+    fn a_linked_worktree_looks_in_the_shared_directory_for_its_own_branch() {
+        let dir = crate::tempdir();
+        let common = repo(dir.path(), "git@github.com:acme/demo.git").join(".git");
+        on_branch(&common, "main");
+        let admin = common.join("worktrees/side");
+        on_branch(&admin, "side");
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        assert_eq!(
+            push_logs(&admin, "side"),
+            vec![(
+                "side".into(),
+                common.join("worktrees/side/../../logs/refs/remotes/origin/side")
+            )]
+        );
     }
 
     #[test]

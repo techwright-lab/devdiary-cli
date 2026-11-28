@@ -58,12 +58,18 @@ pub(crate) const TOOL_TIMING: Gate = Gate {
     fields: &["duration_ms", "interrupted"],
     refusal: "tool_timing_not_accepted",
 };
-const GATES: [&Gate; 5] = [
+pub(crate) const PUSHES: Gate = Gate {
+    key: "accepts_pushes",
+    fields: &["pushes"],
+    refusal: "pushes_not_accepted",
+};
+const GATES: [&Gate; 6] = [
     &DECLARED_RUN,
     &CHECKOUT_STATE,
     &PROMPT_FACTS,
     &SESSION_MODE,
     &TOOL_TIMING,
+    &PUSHES,
 ];
 // Delivered IDs are kept so a late duplicate hook firing is still deduplicated
 // instead of being resent as a conflicting observation.
@@ -482,6 +488,17 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(())
+    }
+    /// When a call's bracket opened, while it is still open.
+    pub fn bracket_opened(&self, bracket: &Bracket) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT opened_at FROM bracket_marks WHERE session_id=? AND tool_use_id=? AND checkout_key=? AND closed_at IS NULL",
+                params![bracket.session_id, bracket.tool_use_id, bracket.checkout_key],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
     /// Closed marks stay until pruned so a bracket that closes later still
     /// counts this one as overlapping. Only other sessions are overlap: one
@@ -1045,6 +1062,19 @@ mod tests {
         }
     }
     const MARK: Mark = Mark { offset: 7, ino: 9 };
+
+    #[test]
+    fn a_bracket_tells_when_it_opened_only_while_it_is_open() {
+        let (_dir, store) = store();
+        let call = bracket("s", "t", "k");
+        assert_eq!(store.bracket_opened(&call).unwrap(), None);
+        store.open_bracket(&call, MARK, HOUR).unwrap();
+        assert_eq!(store.bracket_opened(&call).unwrap(), Some(HOUR));
+        let elsewhere = bracket("s", "t", "other");
+        assert_eq!(store.bracket_opened(&elsewhere).unwrap(), None);
+        store.close_bracket(&call, HOUR + 1).unwrap();
+        assert_eq!(store.bracket_opened(&call).unwrap(), None);
+    }
 
     #[test]
     fn an_outbox_from_0_6_keeps_its_declared_run_answer() {

@@ -570,7 +570,7 @@ session and show one run once.
 The scope request lists the optional reply keys this collector understands:
 
 ```text
-DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing
+DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes
 ```
 
 The server must send an optional key only to a request that names it in that header.
@@ -674,6 +674,47 @@ With `accepts_tool_timing`:
 
 The hook leaves out a value that does not fit its rule and keeps the row. Codex rows carry
 none of these fields.
+
+### Pushes of the checkout's branch
+
+A commit names work on this machine. A push names the branch on GitHub. With a `true`
+answer to `accepts_pushes` in the scope reply, the row that closes a `Bash` call in a
+tracked repository can carry the optional v2 field `pushes`:
+
+```json
+{"pushes": [{"branch": "feat/login", "sha": "0123456789abcdef0123456789abcdef01234567"}]}
+```
+
+`branch` is the name of the remote branch, without the remote's name. `sha` is the commit
+that the push moved it to. One row carries at most 8 pushes, and at most 4 for one branch.
+
+Git writes the line `update by push` to the reflog of a remote branch after the remote
+accepts a push. At the end of a `Bash` call, the hook reads the end of at most two of
+these reflogs, and it keeps the lines that git wrote between the start and the end of the
+call. It starts no git process and it does not read the command. The two reflogs are:
+
+- the remote branch with the name of the checkout's own branch;
+- the upstream that git saved for that branch, when its name is different. Here the hook
+  keeps only a push of the commit that HEAD names at the end of the call. The upstream
+  can be a shared branch: `git worktree add -b topic <dir> origin/main` saves
+  `origin/main`, and the checkout of `main` can push during the call.
+
+The hook reads only the remote that names the repository: `origin`, or the only remote
+with a GitHub URL. A second worktree cannot have the same branch checked out, so its
+ordinary push during the call goes to another branch, and the hook does not read it.
+
+What the hook does not see:
+
+- a push of a branch other than the checkout's own, or to another remote;
+- a push when HEAD is detached, or when the command changed the branch after the push;
+- a push to another name without `-u`, or with `-u` when the command made a commit after
+  the push;
+- a push that deleted a branch, and a push that the remote refused;
+- a push in a repository with reftable storage, or with `core.logAllRefUpdates` off.
+
+A reflog has no finer time than one second. A push that ended in the second in which
+the next `Bash` call started can ride on both rows. The server must count a push once
+for each session, branch and commit.
 
 No harness can reach the real `~/.claude` or `~/.codex`. Every test module that
 starts a process calls `isolation.guard()` from `setUpModule`: the caller's `HOME`,

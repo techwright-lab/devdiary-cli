@@ -1,5 +1,6 @@
 //! Reads only what a checkout's HEAD reflog gained inside one tool-call
-//! bracket. Messages and identities are parsed in memory and never kept.
+//! bracket, and what a push wrote to a remote branch's reflog in that time.
+//! Messages and identities are parsed in memory and never kept.
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
@@ -22,6 +23,10 @@ pub enum Appended {
 
 const MAX_APPENDED: u64 = 64 * 1024;
 const MAX_COMMITS: usize = 20;
+const MAX_TAIL: u64 = 8 * 1024;
+/// Two logs are read for one call, and the wire takes 8 pushes.
+const MAX_PUSHES: usize = 4;
+const PUSH_ACTION: &[u8] = b"update by push";
 const COMMIT_ACTIONS: [&str; 3] = ["commit", "cherry-pick", "revert"];
 const REBASE_ACTIONS: [&str; 6] = [
     "rebase (pick)",
@@ -40,7 +45,7 @@ pub fn checkout_key(gitdir: &Path) -> Option<String> {
 
 /// A reflog that does not exist yet marks offset 0 of a future file.
 pub fn mark(gitdir: &Path) -> Option<Mark> {
-    match open(gitdir) {
+    match open(&gitdir.join("logs/HEAD")) {
         Ok(file) => {
             let m = file.metadata().ok()?;
             Some(Mark {
@@ -54,7 +59,7 @@ pub fn mark(gitdir: &Path) -> Option<Mark> {
 }
 
 pub fn appended(gitdir: &Path, mark: Mark) -> Appended {
-    let file = match open(gitdir) {
+    let file = match open(&gitdir.join("logs/HEAD")) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && mark.ino == 0 => {
             return Appended::Commits(Vec::new());
@@ -93,11 +98,65 @@ pub fn creates_commit(action: &str) -> bool {
     REBASE_ACTIONS.iter().any(|a| action.starts_with(a))
 }
 
-fn open(gitdir: &Path) -> std::io::Result<File> {
+/// The commits that pushes wrote to one remote branch's reflog from `since`
+/// to `until`, in seconds, oldest first and at most the newest four. Git
+/// writes the entry only after the remote accepts the push, and a reflog has
+/// no finer time than a second.
+pub fn pushed(log: &Path, since: i64, until: i64) -> Vec<String> {
+    let Ok(file) = open(log) else {
+        return Vec::new();
+    };
+    let start = file
+        .metadata()
+        .map_or(0, |m| m.len().saturating_sub(MAX_TAIL));
+    let mut raw = Vec::new();
+    let read = (&file)
+        .seek(SeekFrom::Start(start))
+        .and_then(|_| (&file).take(MAX_TAIL).read_to_end(&mut raw));
+    if read.is_err() {
+        return Vec::new();
+    }
+    // A tail that starts inside the file starts inside a line.
+    let first = match start {
+        0 => 0,
+        _ => raw
+            .iter()
+            .position(|b| *b == b'\n')
+            .map_or(raw.len(), |n| n + 1),
+    };
+    let end = raw
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .unwrap_or(0)
+        .max(first);
+    let mut shas = Vec::<String>::new();
+    for line in raw[first..end].split(|b| *b == b'\n') {
+        if let Some(sha) = push(line, since, until) {
+            shas.retain(|seen| *seen != sha);
+            shas.push(sha);
+        }
+    }
+    shas.split_off(shas.len().saturating_sub(MAX_PUSHES))
+}
+
+fn push(line: &[u8], since: i64, until: i64) -> Option<String> {
+    let tab = line.iter().position(|b| *b == b'\t')?;
+    if &line[tab + 1..] != PUSH_ACTION {
+        return None;
+    }
+    let header = String::from_utf8_lossy(&line[..tab]);
+    let mut end = header.rsplitn(3, ' ');
+    let (_zone, at) = (end.next()?, end.next()?.parse::<i64>().ok()?);
+    let new = header.split(' ').nth(1)?;
+    let deleted = new.bytes().all(|b| b == b'0');
+    ((since..=until).contains(&at) && crate::is_sha(new) && !deleted).then(|| new.to_owned())
+}
+
+fn open(path: &Path) -> std::io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
-        .open(gitdir.join("logs/HEAD"))?;
+        .open(path)?;
     if !file.metadata()?.is_file() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
@@ -281,6 +340,89 @@ mod tests {
             append(&gitdir, &line(A, &format!("{i:040x}"), i, "commit: n"));
         }
         assert_eq!(appended(&gitdir, start), Appended::Gap("reflog_overflow"));
+    }
+
+    fn pushed_line(old: &str, new: &str, at: i64) -> String {
+        line(old, new, at, "update by push")
+    }
+    fn remote_log(gitdir: &Path, text: &str) -> std::path::PathBuf {
+        let log = gitdir.join("logs/refs/remotes/origin/feat/login");
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        fs::write(&log, text).unwrap();
+        log
+    }
+
+    #[test]
+    fn only_a_push_inside_the_two_seconds_is_read() {
+        let (_dir, gitdir) = gitdir();
+        let zero = "0".repeat(40);
+        let log = remote_log(
+            &gitdir,
+            &[
+                pushed_line(&zero, A, 99),
+                pushed_line(A, B, 100),
+                line(B, C, 101, "fetch origin: fast-forward"),
+                line(B, C, 101, "update by push to a fork"),
+                pushed_line(B, C, 102),
+                pushed_line(C, A, 103),
+            ]
+            .concat(),
+        );
+        assert_eq!(pushed(&log, 100, 102), vec![B, C]);
+        assert_eq!(pushed(&log, 103, 103), vec![A]);
+        assert_eq!(pushed(&log, 104, 200), Vec::<String>::new());
+        assert_eq!(
+            pushed(&gitdir.join("logs/none"), 0, 200),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_torn_a_malformed_or_a_deleting_push_line_is_skipped() {
+        let (_dir, gitdir) = gitdir();
+        let zero = "0".repeat(40);
+        let log = remote_log(
+            &gitdir,
+            &[
+                pushed_line(A, &zero, 100),
+                format!("{A} {B} x <y> soon +0000\tupdate by push\n"),
+                format!("{A} {} x <y> 100 +0000\tupdate by push\n", "ab"),
+                format!("{A} {C} Ren\u{e9} Example <y> 100 +0000\tupdate by push\n"),
+                pushed_line(A, B, 100).trim_end_matches('\n').to_owned(),
+            ]
+            .concat(),
+        );
+        assert_eq!(pushed(&log, 100, 100), vec![C]);
+    }
+
+    #[test]
+    fn a_long_log_gives_its_newest_four_pushes_from_its_tail() {
+        let (_dir, gitdir) = gitdir();
+        let sha = |i: i64| format!("{i:040x}");
+        let all: String = (1..=200).map(|i| pushed_line(A, &sha(i), 100)).collect();
+        assert!(all.len() as u64 > 2 * MAX_TAIL);
+        let log = remote_log(&gitdir, &all);
+        assert_eq!(
+            pushed(&log, 100, 100),
+            (197..=200).map(sha).collect::<Vec<_>>()
+        );
+        let again = [
+            pushed_line(A, B, 100),
+            pushed_line(B, C, 100),
+            pushed_line(C, B, 100),
+        ];
+        let log = remote_log(&gitdir, &again.concat());
+        assert_eq!(pushed(&log, 100, 100), vec![C, B]);
+    }
+
+    #[test]
+    fn a_symlinked_remote_log_is_never_followed() {
+        let (dir, gitdir) = gitdir();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::write(&elsewhere, pushed_line(A, B, 100)).unwrap();
+        let log = gitdir.join("logs/pushed");
+        std::os::unix::fs::symlink(&elsewhere, &log).unwrap();
+        assert_eq!(pushed(&log, 100, 100), Vec::<String>::new());
     }
 
     #[test]

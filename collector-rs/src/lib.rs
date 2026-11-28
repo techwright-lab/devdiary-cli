@@ -247,7 +247,7 @@ const V1_FIELDS: [&str; 17] = [
     "source",
     "reason",
 ];
-const V2_FIELDS: [&str; 20] = [
+const V2_FIELDS: [&str; 21] = [
     "repository_ref",
     "declared_run_ref",
     "orchestrator",
@@ -268,9 +268,10 @@ const V2_FIELDS: [&str; 20] = [
     "entrypoint",
     "duration_ms",
     "interrupted",
+    "pushes",
 ];
 // Every other wire value is a token.
-const NOT_TOKENS: [&str; 7] = [
+const NOT_TOKENS: [&str; 8] = [
     "schema_version",
     "commits",
     "overlap_count",
@@ -278,6 +279,7 @@ const NOT_TOKENS: [&str; 7] = [
     "session_attended",
     "duration_ms",
     "interrupted",
+    "pushes",
 ];
 pub(crate) const MAX_DURATION_MS: u64 = 86_400_000;
 const ORCHESTRATOR_REFS: [&str; 3] = [
@@ -369,6 +371,7 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         checked_out(&out)?;
         prompted(&out)?;
         timed(&out)?;
+        pushed(&out)?;
         if out
             .get("declared_run_ref")
             .is_some_and(|v| !v.as_str().is_some_and(declared_run_ref))
@@ -419,14 +422,7 @@ fn orchestrated(out: &Object) -> Result<()> {
 // SHAs are claimable only from one Bash bracket inside a known repository.
 fn captured(out: &Object) -> Result<()> {
     let fields = ["commits", "overlap_count", "commit_gap"];
-    if fields.iter().any(|k| out.contains_key(*k))
-        && !(matches!(
-            out.get("event").and_then(Value::as_str),
-            Some("PostToolUse" | "PostToolUseFailure")
-        ) && out.get("tool_name") == Some(&json!("Bash"))
-            && out.contains_key("tool_use_id")
-            && out.contains_key("repository_ref"))
-    {
+    if fields.iter().any(|k| out.contains_key(*k)) && !closes_bracket(out) {
         return Err("invalid_commits".into());
     }
     if out.contains_key("commits") && !out.contains_key("overlap_count") {
@@ -449,6 +445,42 @@ fn captured(out: &Object) -> Result<()> {
             .is_some_and(|g| !matches!(g.as_str(), Some("reflog_rewritten" | "reflog_overflow")))
     {
         return Err("invalid_commits".into());
+    }
+    Ok(())
+}
+
+fn closes_bracket(out: &Object) -> bool {
+    matches!(
+        out.get("event").and_then(Value::as_str),
+        Some("PostToolUse" | "PostToolUseFailure")
+    ) && out.get("tool_name") == Some(&json!("Bash"))
+        && out.contains_key("tool_use_id")
+        && out.contains_key("repository_ref")
+}
+
+// A push is claimable where a commit is: from one Bash bracket inside a known
+// repository. Each one names a remote branch and the commit it moved to.
+fn pushed(out: &Object) -> Result<()> {
+    let Some(pushes) = out.get("pushes") else {
+        return Ok(());
+    };
+    let named = |push: &Value| {
+        push.as_object().is_some_and(|push| {
+            let text = |key| push.get(key).and_then(Value::as_str);
+            push.len() == 2
+                && text("branch").is_some_and(branch_name)
+                && text("sha").is_some_and(is_sha)
+        })
+    };
+    let valid = pushes.as_array().is_some_and(|pushes| {
+        (1..=8).contains(&pushes.len())
+            && pushes
+                .iter()
+                .enumerate()
+                .all(|(at, push)| named(push) && !pushes[..at].contains(push))
+    });
+    if !valid || !closes_bracket(out) {
+        return Err("invalid_pushes".into());
     }
     Ok(())
 }

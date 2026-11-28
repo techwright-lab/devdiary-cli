@@ -684,3 +684,96 @@ fn only_v2_rows_carry_session_mode_and_tool_timing() {
         assert_eq!(wire.get(field), None, "{field}");
     }
 }
+
+fn pushing(event: &str, pushes: serde_json::Value) -> serde_json::Value {
+    let mut row = local_v2();
+    row["event"] = event.into();
+    row["pushes"] = pushes;
+    row
+}
+
+#[test]
+fn v2_pushes_freeze_as_branch_and_commit_pairs() {
+    let config = installation();
+    let one = serde_json::json!({"branch": BRANCH, "sha": HEAD_SHA});
+    let other = serde_json::json!({"branch": "main", "sha": HEAD_SHA});
+    for event in ["PostToolUse", "PostToolUseFailure"] {
+        let row = pushing(event, serde_json::json!([one, other]));
+        let wire = frozen(&config, &row).expect(event);
+        assert_eq!(wire["pushes"], serde_json::json!([one, other]), "{event}");
+        assert!(wire.get("commits").is_some());
+    }
+    let mut alone = pushing("PostToolUse", serde_json::json!([one]));
+    let fields = alone.as_object_mut().unwrap();
+    fields.remove("commits");
+    fields.remove("overlap_count");
+    assert_eq!(frozen(&config, &alone).unwrap()["pushes"][0], one);
+    let eight: Vec<_> = (0..8)
+        .map(|i| serde_json::json!({"branch": format!("b{i}"), "sha": HEAD_SHA}))
+        .collect();
+    assert!(frozen(&config, &pushing("PostToolUse", eight.into())).is_some());
+}
+
+#[test]
+fn v2_refuses_malformed_pushes() {
+    let config = installation();
+    let one = serde_json::json!({"branch": BRANCH, "sha": HEAD_SHA});
+    let nine: Vec<_> = (0..9)
+        .map(|i| serde_json::json!({"branch": format!("b{i}"), "sha": HEAD_SHA}))
+        .collect();
+    for pushes in [
+        serde_json::json!([]),
+        serde_json::json!(nine),
+        serde_json::json!([one, one]),
+        serde_json::json!(one),
+        serde_json::json!([HEAD_SHA]),
+        serde_json::json!([{"branch": BRANCH}]),
+        serde_json::json!([{"sha": HEAD_SHA}]),
+        serde_json::json!([{"branch": BRANCH, "sha": HEAD_SHA, "remote": "origin"}]),
+        serde_json::json!([{"branch": "a b", "sha": HEAD_SHA}]),
+        serde_json::json!([{"branch": "a..b", "sha": HEAD_SHA}]),
+        serde_json::json!([{"branch": BRANCH, "sha": "abc"}]),
+        serde_json::json!([{"branch": BRANCH, "sha": HEAD_SHA.to_uppercase()}]),
+        serde_json::json!([{"branch": 7, "sha": HEAD_SHA}]),
+    ] {
+        let row = pushing("PostToolUse", pushes.clone());
+        assert!(frozen(&config, &row).is_none(), "{pushes}");
+    }
+}
+
+#[test]
+fn v2_pushes_ride_only_on_the_row_that_closes_a_bash_call_in_a_repository() {
+    let config = installation();
+    let pushes = serde_json::json!([{"branch": BRANCH, "sha": HEAD_SHA}]);
+    for event in ["PreToolUse", "Stop", "UserPromptSubmit", "SessionEnd"] {
+        let mut row = pushing(event, pushes.clone());
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("commits");
+        fields.remove("overlap_count");
+        assert!(frozen(&config, &row).is_none(), "{event}");
+    }
+    for (field, value) in [
+        ("tool_name", serde_json::json!("Edit")),
+        ("tool_use_id", serde_json::Value::Null),
+        ("repository_ref", serde_json::Value::Null),
+    ] {
+        let mut row = pushing("PostToolUse", pushes.clone());
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("commits");
+        fields.remove("overlap_count");
+        row[field] = value;
+        assert!(frozen(&config, &row).is_none(), "{field}");
+    }
+}
+
+#[test]
+fn only_v2_rows_carry_pushes() {
+    let mut config = installation();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    let mut row = pushing(
+        "PostToolUse",
+        serde_json::json!([{"branch": BRANCH, "sha": HEAD_SHA}]),
+    );
+    row["schema_version"] = 1.into();
+    assert_eq!(frozen(&config, &row).unwrap().get("pushes"), None);
+}
