@@ -244,7 +244,7 @@ const V1_FIELDS: [&str; 17] = [
     "source",
     "reason",
 ];
-const V2_FIELDS: [&str; 14] = [
+const V2_FIELDS: [&str; 20] = [
     "repository_ref",
     "declared_run_ref",
     "orchestrator",
@@ -259,7 +259,24 @@ const V2_FIELDS: [&str; 14] = [
     "checkout_key",
     "prompt_origin",
     "prompt_repeat",
+    "permission_mode",
+    "effort",
+    "session_attended",
+    "entrypoint",
+    "duration_ms",
+    "interrupted",
 ];
+// Every other wire value is a token.
+const NOT_TOKENS: [&str; 7] = [
+    "schema_version",
+    "commits",
+    "overlap_count",
+    "prompt_repeat",
+    "session_attended",
+    "duration_ms",
+    "interrupted",
+];
+pub(crate) const MAX_DURATION_MS: u64 = 86_400_000;
 const ORCHESTRATOR_REFS: [&str; 3] = [
     "orchestrator_agent_ref",
     "orchestrator_run_ref",
@@ -347,6 +364,7 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         captured(&out)?;
         checked_out(&out)?;
         prompted(&out)?;
+        timed(&out)?;
         if out
             .get("declared_run_ref")
             .is_some_and(|v| !v.as_str().is_some_and(declared_run_ref))
@@ -355,15 +373,7 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         }
     }
     for (k, v) in &out {
-        if ![
-            "schema_version",
-            "commits",
-            "overlap_count",
-            "prompt_repeat",
-        ]
-        .contains(&k.as_str())
-            && !v.as_str().is_some_and(token)
-        {
+        if !NOT_TOKENS.contains(&k.as_str()) && !v.as_str().is_some_and(token) {
             return Err("invalid_metadata".into());
         }
     }
@@ -435,6 +445,23 @@ fn captured(out: &Object) -> Result<()> {
             .is_some_and(|g| !matches!(g.as_str(), Some("reflog_rewritten" | "reflog_overflow")))
     {
         return Err("invalid_commits".into());
+    }
+    Ok(())
+}
+
+// A hint about the whole session rides on any row. A tool's own time rides
+// only on the row that closes its call.
+fn timed(out: &Object) -> Result<()> {
+    let event = out.get("event").and_then(Value::as_str);
+    let closes = matches!(event, Some("PostToolUse" | "PostToolUseFailure"));
+    let duration = out.get("duration_ms");
+    let interrupted = out.get("interrupted");
+    if out.get("session_attended").is_some_and(|v| !v.is_boolean())
+        || duration
+            .is_some_and(|ms| !closes || !ms.as_u64().is_some_and(|ms| ms <= MAX_DURATION_MS))
+        || interrupted.is_some_and(|v| event != Some("PostToolUseFailure") || !v.is_boolean())
+    {
+        return Err("invalid_session_facts".into());
     }
     Ok(())
 }

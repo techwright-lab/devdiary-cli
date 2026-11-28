@@ -569,7 +569,7 @@ session and show one run once.
 The scope request lists the optional reply keys this collector understands:
 
 ```text
-DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin
+DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing
 ```
 
 The server must send an optional key only to a request that names it in that header.
@@ -646,6 +646,33 @@ optional v2 fields to a Claude Code `UserPromptSubmit` row:
 The outbox counts the prompts of a turn in `prompt_counts`, by session and `prompt_id`.
 It holds no text. It keeps the newest 256 turns for six hours. Codex rows carry neither
 field. The answer is saved and withdrawn like the answer for `declared_run_ref`.
+
+### Session mode and tool run time
+
+Two more scope keys turn on optional v2 fields of Claude Code rows. Each answer is saved
+and withdrawn like the answer for `declared_run_ref`.
+
+With `accepts_session_mode`:
+
+- `permission_mode` and `effort` (the hook's `effort.level`), on each event whose hook
+  input has them. Claude Code leaves `permission_mode` out of `SessionStart`,
+  `SubagentStart` and `SessionEnd`, and `effort` out of `SessionStart`,
+  `UserPromptSubmit`, `SubagentStart` and `SessionEnd`.
+- `session_attended`: `true` when `CLAUDE_CODE_SESSION_ATTENDED` is `1` in the hook's
+  environment and `false` when it is `0`. Claude Code 2.1.332 set `1` in an interactive
+  session and `0` in a `--print` session.
+- `entrypoint`: the value of `CLAUDE_CODE_ENTRYPOINT`, for example `cli` or `sdk-cli`.
+
+The Claude Code documentation names neither variable. The server reads both as hints.
+
+With `accepts_tool_timing`:
+
+- `duration_ms` on a `PostToolUse` or `PostToolUseFailure` row: the hook's own
+  `duration_ms`, from 0 to 86,400,000. It leaves out the wait for a permission answer.
+- `interrupted` on a `PostToolUseFailure` row: the hook's `is_interrupt`.
+
+The hook leaves out a value that does not fit its rule and keeps the row. Codex rows carry
+none of these fields.
 
 No harness can reach the real `~/.claude` or `~/.codex`. Every test module that
 starts a process calls `isolation.guard()` from `setUpModule`: the caller's `HOME`,

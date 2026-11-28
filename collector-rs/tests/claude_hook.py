@@ -79,6 +79,8 @@ GATES = {
     "served_declared_run": "accepts_declared_run_ref",
     "served_checkout_state": "accepts_checkout_state",
     "served_prompt_facts": "accepts_prompt_origin",
+    "served_session_mode": "accepts_session_mode",
+    "served_tool_timing": "accepts_tool_timing",
 }
 
 
@@ -1585,6 +1587,160 @@ class InstallationScopeHookTest(InstallationFixture, unittest.TestCase):
 
 BRACKET_FIELDS = {"commits", "overlap_count", "commit_gap"}
 HOUR_NS = 3_600_000_000_000
+
+
+MODE_FIELDS = {"permission_mode", "effort", "session_attended", "entrypoint"}
+TIMING_FIELDS = {"duration_ms", "interrupted"}
+ATTENDED = {"CLAUDE_CODE_SESSION_ATTENDED": "1", "CLAUDE_CODE_ENTRYPOINT": "cli"}
+# A suite started from inside Claude Code inherits both variables.
+NO_HINTS = {"CLAUDE_CODE_SESSION_ATTENDED": "", "CLAUDE_CODE_ENTRYPOINT": ""}
+
+
+class SessionModeHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self):
+        self.served_session_mode = True
+        self.connect()
+        self.sync()
+
+    def mode(self, row):
+        return {field: row[field] for field in MODE_FIELDS if field in row}
+
+    def test_a_row_carries_the_mode_the_effort_and_the_two_hints(self):
+        self.accepted()
+        self.hook(
+            self.main,
+            event="Stop",
+            fields={"permission_mode": "acceptEdits", "effort": {"level": "xhigh"}},
+            **ATTENDED,
+        )
+        self.assertEqual(
+            self.mode(self.rows()[0]),
+            {
+                "permission_mode": "acceptEdits",
+                "effort": "xhigh",
+                "session_attended": True,
+                "entrypoint": "cli",
+            },
+        )
+
+    def test_a_headless_session_is_not_attended(self):
+        self.accepted()
+        self.hook(
+            self.main,
+            event="SessionStart",
+            CLAUDE_CODE_SESSION_ATTENDED="0",
+            CLAUDE_CODE_ENTRYPOINT="sdk-cli",
+        )
+        self.assertEqual(
+            self.mode(self.rows()[0]),
+            {"session_attended": False, "entrypoint": "sdk-cli"},
+        )
+
+    def test_an_event_without_a_field_sends_none_and_keeps_its_row(self):
+        self.accepted()
+        self.hook(self.main, event="SessionStart", **NO_HINTS)
+        self.assertEqual(self.mode(self.rows()[0]), {})
+
+    def test_a_value_the_wire_refuses_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        self.hook(
+            self.main,
+            event="Stop",
+            fields={"permission_mode": "", "effort": {"level": "very high"}},
+            CLAUDE_CODE_SESSION_ATTENDED="yes",
+            CLAUDE_CODE_ENTRYPOINT="has space",
+        )
+        self.hook(
+            self.main,
+            tool_use_id="tool-2",
+            event="Stop",
+            fields={"permission_mode": 7, "effort": "high"},
+            **NO_HINTS,
+        )
+        self.assertEqual([self.mode(row) for row in self.rows()], [{}, {}])
+        self.assertEqual(self.drops(), {})
+
+    def test_the_wire_carries_the_mode(self):
+        self.accepted()
+        self.hook(
+            self.main, event="Stop", fields={"permission_mode": "plan"}, **ATTENDED
+        )
+        self.sync()
+        sent = json.loads(self.received[0])
+        self.assertEqual(sent["permission_mode"], "plan")
+        self.assertIs(sent["session_attended"], True)
+
+    def test_no_row_carries_the_mode_until_a_refresh_says_true(self):
+        self.connect()
+        fields = {"permission_mode": "plan", "effort": {"level": "low"}}
+        self.hook(self.main, event="Stop", fields=fields, **ATTENDED)
+        self.served_session_mode = False
+        self.sync()
+        self.hook(
+            self.main, tool_use_id="tool-2", event="Stop", fields=fields, **ATTENDED
+        )
+        self.assertEqual([self.mode(row) for row in self.rows()], [{}])
+        self.assertEqual(MODE_FIELDS & json.loads(self.received[0]).keys(), set())
+
+
+class ToolTimingHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self):
+        self.served_tool_timing = True
+        self.connect()
+        self.sync()
+
+    def timing(self):
+        return [
+            {field: row[field] for field in TIMING_FIELDS if field in row}
+            for row in self.rows()
+        ]
+
+    def test_the_row_that_closes_a_call_carries_its_run_time(self):
+        self.accepted()
+        self.hook(self.main, event="PreToolUse", fields={"duration_ms": 9})
+        self.hook(self.main, event="PostToolUse", fields={"duration_ms": 1587})
+        self.assertEqual(self.timing(), [{}, {"duration_ms": 1587}])
+
+    def test_a_failed_call_says_whether_the_person_stopped_it(self):
+        self.accepted()
+        for number, stopped in enumerate((True, False)):
+            self.hook(
+                self.main,
+                tool_use_id=f"tool-{number}",
+                event="PostToolUseFailure",
+                fields={"duration_ms": 12, "is_interrupt": stopped},
+            )
+        self.hook(
+            self.main,
+            tool_use_id="tool-9",
+            event="PostToolUse",
+            fields={"is_interrupt": True},
+        )
+        self.assertEqual(
+            self.timing(),
+            [
+                {"duration_ms": 12, "interrupted": True},
+                {"duration_ms": 12, "interrupted": False},
+                {},
+            ],
+        )
+
+    def test_a_time_the_wire_refuses_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        for number, bad in enumerate((86_400_001, -1, 1.5, "12", None)):
+            self.hook(
+                self.main,
+                tool_use_id=f"tool-{number}",
+                event="PostToolUse",
+                fields={"duration_ms": bad},
+            )
+        self.assertEqual(self.timing(), [{}] * 5)
+        self.assertEqual(self.drops(), {})
+
+    def test_no_row_carries_the_time_until_a_refresh_says_true(self):
+        self.connect()
+        self.hook(self.main, event="PostToolUse", fields={"duration_ms": 5})
+        self.assertEqual(self.timing(), [{}])
 
 
 PROMPT_FIELDS = {"prompt_origin", "prompt_repeat"}

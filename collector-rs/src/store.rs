@@ -43,7 +43,28 @@ pub(crate) const PROMPT_FACTS: Gate = Gate {
     fields: &["prompt_origin", "prompt_repeat"],
     refusal: "prompt_facts_not_accepted",
 };
-const GATES: [&Gate; 3] = [&DECLARED_RUN, &CHECKOUT_STATE, &PROMPT_FACTS];
+pub(crate) const SESSION_MODE: Gate = Gate {
+    key: "accepts_session_mode",
+    fields: &[
+        "permission_mode",
+        "effort",
+        "session_attended",
+        "entrypoint",
+    ],
+    refusal: "session_mode_not_accepted",
+};
+pub(crate) const TOOL_TIMING: Gate = Gate {
+    key: "accepts_tool_timing",
+    fields: &["duration_ms", "interrupted"],
+    refusal: "tool_timing_not_accepted",
+};
+const GATES: [&Gate; 5] = [
+    &DECLARED_RUN,
+    &CHECKOUT_STATE,
+    &PROMPT_FACTS,
+    &SESSION_MODE,
+    &TOOL_TIMING,
+];
 // Delivered IDs are kept so a late duplicate hook firing is still deduplicated
 // instead of being resent as a conflicting observation.
 const TOMBSTONES: i64 = 4000;

@@ -540,3 +540,110 @@ fn only_v2_rows_carry_prompt_facts() {
     assert_eq!(wire.get("prompt_origin"), None);
     assert_eq!(wire.get("prompt_repeat"), None);
 }
+
+fn on_event(event: &str, change: serde_json::Value) -> serde_json::Value {
+    let mut row = local_v2();
+    let fields = row.as_object_mut().unwrap();
+    fields.remove("commits");
+    fields.remove("overlap_count");
+    row["event"] = event.into();
+    for (key, value) in change.as_object().unwrap() {
+        row[key.as_str()] = value.clone();
+    }
+    row
+}
+
+#[test]
+fn v2_session_mode_rides_on_any_row_with_its_own_types() {
+    let mode = serde_json::json!({
+        "permission_mode": "acceptEdits",
+        "effort": "xhigh",
+        "session_attended": false,
+        "entrypoint": "sdk-cli",
+    });
+    for event in ["SessionStart", "UserPromptSubmit", "PreToolUse", "Stop"] {
+        let wire = frozen(&installation(), &on_event(event, mode.clone())).expect(event);
+        assert_eq!(wire["permission_mode"], "acceptEdits", "{event}");
+        assert_eq!(wire["effort"], "xhigh", "{event}");
+        assert_eq!(wire["session_attended"], false, "{event}");
+        assert_eq!(wire["entrypoint"], "sdk-cli", "{event}");
+    }
+}
+
+#[test]
+fn v2_refuses_session_mode_of_the_wrong_type() {
+    for change in [
+        serde_json::json!({"session_attended": "true"}),
+        serde_json::json!({"session_attended": 1}),
+        serde_json::json!({"permission_mode": "has space"}),
+        serde_json::json!({"permission_mode": ""}),
+        serde_json::json!({"effort": {"level": "low"}}),
+        serde_json::json!({"entrypoint": true}),
+    ] {
+        assert!(
+            frozen(&installation(), &on_event("Stop", change.clone())).is_none(),
+            "{change}"
+        );
+    }
+}
+
+#[test]
+fn v2_tool_timing_rides_only_on_the_row_that_closes_a_call() {
+    let config = installation();
+    let closed = on_event("PostToolUse", serde_json::json!({"duration_ms": 1587}));
+    assert_eq!(frozen(&config, &closed).unwrap()["duration_ms"], 1587);
+    let failed = on_event(
+        "PostToolUseFailure",
+        serde_json::json!({"duration_ms": 0, "interrupted": true}),
+    );
+    let wire = frozen(&config, &failed).unwrap();
+    assert_eq!(wire["duration_ms"], 0);
+    assert_eq!(wire["interrupted"], true);
+    for (event, change) in [
+        ("PreToolUse", serde_json::json!({"duration_ms": 5})),
+        ("Stop", serde_json::json!({"duration_ms": 5})),
+        ("PostToolUse", serde_json::json!({"interrupted": false})),
+        ("Stop", serde_json::json!({"interrupted": true})),
+        (
+            "PostToolUse",
+            serde_json::json!({"duration_ms": 86_400_001}),
+        ),
+        ("PostToolUse", serde_json::json!({"duration_ms": -1})),
+        ("PostToolUse", serde_json::json!({"duration_ms": 1.5})),
+        ("PostToolUse", serde_json::json!({"duration_ms": "5"})),
+        (
+            "PostToolUseFailure",
+            serde_json::json!({"interrupted": "true"}),
+        ),
+    ] {
+        assert!(
+            frozen(&config, &on_event(event, change.clone())).is_none(),
+            "{event} {change}"
+        );
+    }
+}
+
+#[test]
+fn only_v2_rows_carry_session_mode_and_tool_timing() {
+    let mut config = installation();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    let mut row = on_event(
+        "PostToolUseFailure",
+        serde_json::json!({
+            "permission_mode": "default", "effort": "low", "session_attended": true,
+            "entrypoint": "cli", "duration_ms": 5, "interrupted": false,
+        }),
+    );
+    row["schema_version"] = 1.into();
+    let wire = frozen(&config, &row).unwrap();
+    for field in [
+        "permission_mode",
+        "effort",
+        "session_attended",
+        "entrypoint",
+        "duration_ms",
+        "interrupted",
+    ] {
+        assert_eq!(wire.get(field), None, "{field}");
+    }
+}

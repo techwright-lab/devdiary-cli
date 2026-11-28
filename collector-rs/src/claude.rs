@@ -13,8 +13,8 @@ use crate::{
     ordered::{self, Json},
     reflog::{self, Appended},
     store::{
-        Bracket, CHECKOUT_STATE, DECLARED_RUN, FINGERPRINT, PROMPT_FACTS, SETTINGS_LOCK, Store,
-        create_private, owner_writable, private,
+        Bracket, CHECKOUT_STATE, DECLARED_RUN, FINGERPRINT, PROMPT_FACTS, SESSION_MODE,
+        SETTINGS_LOCK, Store, TOOL_TIMING, create_private, owner_writable, private,
     },
     text, token,
     vendor::Vendor,
@@ -1139,7 +1139,7 @@ fn without(p: &Object, raw: &[u8]) -> Result<Vec<u8>> {
     ordered::render(&ordered, raw)
 }
 
-const HOOK_FIELDS: [&str; 12] = [
+const HOOK_FIELDS: [&str; 16] = [
     "hook_event_name",
     "session_id",
     "cwd",
@@ -1152,6 +1152,10 @@ const HOOK_FIELDS: [&str; 12] = [
     "model",
     "reason",
     "tool_name",
+    "permission_mode",
+    "effort",
+    "duration_ms",
+    "is_interrupt",
 ];
 /// The text Claude Code puts at the start of a prompt that it sends itself
 /// when background work reports back.
@@ -1428,6 +1432,58 @@ fn correlated(
         &serde_json::to_vec(&tuple)?,
     ))
 }
+const ATTENDED_ENV: &str = "CLAUDE_CODE_SESSION_ATTENDED";
+const ENTRYPOINT_ENV: &str = "CLAUDE_CODE_ENTRYPOINT";
+
+// The mode and the effort ride on the events that carry them. Claude Code
+// documents neither variable, so the server reads both as hints. Codex rows
+// wait for a capture of their own.
+fn session_mode(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
+    if row.get("runtime") != Some(&json!(Vendor::Claude.runtime()))
+        || !store.accepts(&SESSION_MODE)?
+    {
+        return Ok(());
+    }
+    let named = |value: Option<&Value>| value.filter(|v| v.as_str().is_some_and(token)).cloned();
+    if let Some(mode) = named(data.get("permission_mode")) {
+        row.insert("permission_mode".into(), mode);
+    }
+    if let Some(level) = named(data.get("effort").and_then(|effort| effort.get("level"))) {
+        row.insert("effort".into(), level);
+    }
+    match std::env::var(ATTENDED_ENV).as_deref() {
+        Ok("1") => row.insert("session_attended".into(), true.into()),
+        Ok("0") => row.insert("session_attended".into(), false.into()),
+        _ => None,
+    };
+    if let Some(entrypoint) = std::env::var(ENTRYPOINT_ENV).ok().filter(|e| token(e)) {
+        row.insert("entrypoint".into(), entrypoint.into());
+    }
+    Ok(())
+}
+// The harness's own count of a tool's run time, without the wait for permission.
+fn tool_timing(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
+    let event = text(row, "event")?;
+    if !["PostToolUse", "PostToolUseFailure"].contains(&event) || !store.accepts(&TOOL_TIMING)? {
+        return Ok(());
+    }
+    let failed = event == "PostToolUseFailure";
+    if let Some(ms) = data
+        .get("duration_ms")
+        .and_then(Value::as_u64)
+        .filter(|ms| *ms <= crate::MAX_DURATION_MS)
+    {
+        row.insert("duration_ms".into(), ms.into());
+    }
+    if let Some(interrupted) = data
+        .get("is_interrupt")
+        .and_then(Value::as_bool)
+        .filter(|_| failed)
+    {
+        row.insert("interrupted".into(), interrupted.into());
+    }
+    Ok(())
+}
 // A later prompt of a running turn has that turn's prompt ID, so its number
 // goes into its observation ID. Past the wire's limit it is a conflict, as before.
 fn prompt_facts(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
@@ -1661,6 +1717,8 @@ fn capture(plan_path: &Path, p: &Object, state: &Path, data: &Object) -> Result<
         checkout_state(&store, &mut row, &gitdir)?;
     }
     prompt_facts(&store, &mut row, data)?;
+    session_mode(&store, &mut row, data)?;
+    tool_timing(&store, &mut row, data)?;
     if ["UserPromptSubmit", "Stop", "SessionEnd", "Interrupt"].contains(&text(&row, "event")?) {
         store.release_brackets(text(&row, "session_id")?, nanos_now()?)?;
     }
