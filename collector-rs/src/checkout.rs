@@ -46,6 +46,68 @@ pub fn locate(cwd: &Path) -> (Checkout, Option<PathBuf>) {
     (Checkout::Absent, None)
 }
 
+/// Where a checkout's HEAD points. A branch is kept only when its name fits
+/// the wire's rule, a commit only when a plain read finds its SHA.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Head {
+    pub branch: Option<String>,
+    pub commit: Option<String>,
+}
+
+pub fn head(gitdir: &Path) -> Head {
+    let Some(raw) = read(&gitdir.join("HEAD"), MAX_POINTER) else {
+        return Head::default();
+    };
+    let Ok(raw) = String::from_utf8(raw) else {
+        return Head::default();
+    };
+    let raw = raw.trim_end_matches(['\n', '\r']);
+    let Some(name) = raw.strip_prefix("ref: refs/heads/") else {
+        return Head {
+            branch: None,
+            commit: crate::is_sha(raw).then(|| raw.to_owned()),
+        };
+    };
+    if !ref_path(name) {
+        return Head::default();
+    }
+    Head {
+        branch: crate::branch_name(name).then(|| name.to_owned()),
+        commit: common_dir(gitdir).and_then(|common| branch_commit(&common, name)),
+    }
+}
+
+// Git refuses these parts in a ref name. Refusing them here also keeps the
+// ref's path inside refs/heads, and leaves out a reftable repository's stub.
+fn ref_path(name: &str) -> bool {
+    name.split('/')
+        .all(|part| !part.is_empty() && !part.starts_with('.'))
+}
+
+// A branch that git has packed has no file of its own.
+fn branch_commit(common: &Path, name: &str) -> Option<String> {
+    let reference = format!("refs/heads/{name}");
+    let loose = read(&common.join(&reference), MAX_POINTER);
+    let sha = match loose {
+        Some(raw) => String::from_utf8(raw).ok()?,
+        None => packed(regular(&common.join("packed-refs"))?, &reference)?,
+    };
+    let sha = sha.trim_end_matches(['\n', '\r']);
+    crate::is_sha(sha).then(|| sha.to_owned())
+}
+
+fn packed(refs: File, reference: &str) -> Option<String> {
+    BufReader::new(refs.take(MAX_CONFIG))
+        .split(b'\n')
+        .map_while(|line| line.ok())
+        .find_map(|line| {
+            let sha = line
+                .strip_suffix(reference.as_bytes())?
+                .strip_suffix(b" ")?;
+            String::from_utf8(sha.to_vec()).ok()
+        })
+}
+
 // Git itself walks past a directory that is not a repository, and so must a
 // run working under one, or every row in that tree drops as unknown.
 fn stray_git_dir(dotgit: &Path) -> bool {
@@ -303,6 +365,147 @@ mod tests {
         assert_eq!(locate(&tree.join("src")).1, Some(admin));
         assert_eq!(locate(&main).1, Some(main.join(".git")));
         assert_eq!(locate(dir.path()), (Checkout::Absent, None));
+    }
+
+    const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+    const OTHER: &str = "89abcdef0123456789abcdef0123456789abcdef";
+
+    fn on_branch(gitdir: &Path, name: &str) {
+        fs::create_dir_all(gitdir).unwrap();
+        fs::write(gitdir.join("HEAD"), format!("ref: refs/heads/{name}\n")).unwrap();
+    }
+    fn loose(common: &Path, name: &str, sha: &str) {
+        let file = common.join("refs/heads").join(name);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, format!("{sha}\n")).unwrap();
+    }
+
+    #[test]
+    fn head_names_the_branch_and_its_commit() {
+        let dir = crate::tempdir();
+        let gitdir = dir.path().join(".git");
+        on_branch(&gitdir, "feature/login");
+        loose(&gitdir, "feature/login", SHA);
+        loose(&gitdir, "feature/other", OTHER);
+        assert_eq!(
+            head(&gitdir),
+            Head {
+                branch: Some("feature/login".into()),
+                commit: Some(SHA.into())
+            }
+        );
+    }
+
+    #[test]
+    fn a_linked_worktree_has_its_own_head_and_the_shared_refs() {
+        let dir = crate::tempdir();
+        let common = dir.path().join(".git");
+        on_branch(&common, "main");
+        loose(&common, "main", OTHER);
+        loose(&common, "feature", SHA);
+        let admin = common.join("worktrees/feature");
+        on_branch(&admin, "feature");
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        assert_eq!(
+            head(&admin),
+            Head {
+                branch: Some("feature".into()),
+                commit: Some(SHA.into())
+            }
+        );
+    }
+
+    #[test]
+    fn a_packed_branch_is_found_in_packed_refs() {
+        let dir = crate::tempdir();
+        let gitdir = dir.path().join(".git");
+        on_branch(&gitdir, "main");
+        fs::write(
+            gitdir.join("packed-refs"),
+            format!(
+                "# pack-refs with: peeled fully-peeled sorted\n{OTHER} refs/heads/main-old\n{SHA} refs/heads/main\n{OTHER} refs/remotes/origin/refs/heads/main\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(head(&gitdir).commit.as_deref(), Some(SHA));
+    }
+
+    #[test]
+    fn a_loose_ref_wins_over_its_packed_line() {
+        let dir = crate::tempdir();
+        let gitdir = dir.path().join(".git");
+        on_branch(&gitdir, "main");
+        loose(&gitdir, "main", SHA);
+        fs::write(
+            gitdir.join("packed-refs"),
+            format!("{OTHER} refs/heads/main\n"),
+        )
+        .unwrap();
+        assert_eq!(head(&gitdir).commit.as_deref(), Some(SHA));
+    }
+
+    #[test]
+    fn a_detached_head_has_a_commit_and_no_branch() {
+        let dir = crate::tempdir();
+        let gitdir = dir.path().join(".git");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(gitdir.join("HEAD"), format!("{SHA}\n")).unwrap();
+        assert_eq!(
+            head(&gitdir),
+            Head {
+                branch: None,
+                commit: Some(SHA.into())
+            }
+        );
+    }
+
+    #[test]
+    fn a_branch_name_the_wire_refuses_keeps_its_commit() {
+        let dir = crate::tempdir();
+        let gitdir = dir.path().join(".git");
+        on_branch(&gitdir, "fix/#12 caf\u{e9}");
+        loose(&gitdir, "fix/#12 caf\u{e9}", SHA);
+        assert_eq!(
+            head(&gitdir),
+            Head {
+                branch: None,
+                commit: Some(SHA.into())
+            }
+        );
+    }
+
+    #[test]
+    fn a_head_that_names_no_branch_file_is_unknown() {
+        let dir = crate::tempdir();
+        let gitdir = dir.path().join("repo/.git");
+        fs::create_dir_all(&gitdir).unwrap();
+        fs::write(dir.path().join("outside"), format!("{SHA}\n")).unwrap();
+        for target in [
+            "ref: refs/heads/.invalid",
+            "ref: refs/heads/../../../../outside",
+            "ref: refs/heads/",
+            "ref: refs/remotes/origin/main",
+            "not a head",
+        ] {
+            fs::write(gitdir.join("HEAD"), format!("{target}\n")).unwrap();
+            assert_eq!(head(&gitdir), Head::default(), "{target}");
+        }
+        fs::remove_file(gitdir.join("HEAD")).unwrap();
+        assert_eq!(head(&gitdir), Head::default());
+    }
+
+    #[test]
+    fn a_branch_with_no_commit_yet_has_only_its_name() {
+        let dir = crate::tempdir();
+        let gitdir = dir.path().join(".git");
+        on_branch(&gitdir, "main");
+        assert_eq!(
+            head(&gitdir),
+            Head {
+                branch: Some("main".into()),
+                commit: None
+            }
+        );
     }
 
     #[test]

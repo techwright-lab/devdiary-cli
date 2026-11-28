@@ -133,11 +133,7 @@ fn entry(line: &[u8]) -> Option<String> {
     let header = std::str::from_utf8(header).ok()?;
     let mut fields = header.splitn(3, ' ');
     let (_, new, _) = (fields.next()?, fields.next()?, fields.next()?);
-    let hex = new.len() == 40
-        && new
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    hex.then(|| new.to_owned())
+    crate::is_sha(new).then(|| new.to_owned())
 }
 
 #[cfg(test)]

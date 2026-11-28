@@ -12,7 +12,10 @@ use crate::{
     orchestrators::{self, Declared},
     ordered::{self, Json},
     reflog::{self, Appended},
-    store::{Bracket, FINGERPRINT, SETTINGS_LOCK, Store, create_private, owner_writable, private},
+    store::{
+        Bracket, CHECKOUT_STATE, DECLARED_RUN, FINGERPRINT, SETTINGS_LOCK, Store, create_private,
+        owner_writable, private,
+    },
     text, token,
     vendor::Vendor,
 };
@@ -1393,6 +1396,25 @@ fn bracket(store: &Store, state: &Path, row: &mut Object, gitdir: &Path) -> Resu
     }
     Ok(())
 }
+// Read where a session or a turn starts or ends: a branch can change between them.
+fn checkout_state(store: &Store, row: &mut Object, gitdir: &Path) -> Result<()> {
+    let boundary =
+        ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"].contains(&text(row, "event")?);
+    if !boundary || !store.accepts(&CHECKOUT_STATE)? {
+        return Ok(());
+    }
+    let head = checkout::head(gitdir);
+    for (field, value) in [
+        ("branch", head.branch),
+        ("head_sha", head.commit),
+        ("checkout_key", reflog::checkout_key(gitdir)),
+    ] {
+        if let Some(value) = value {
+            row.insert(field.into(), value.into());
+        }
+    }
+    Ok(())
+}
 fn nanos_now() -> Result<i64> {
     Ok(i64::try_from(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos(),
@@ -1533,13 +1555,14 @@ fn capture(plan_path: &Path, p: &Object, state: &Path, data: &Object) -> Result<
     let Some((mut row, gitdir)) = normalized else {
         return store.self_test(session);
     };
-    if store.accepts_declared_run()?
+    if store.accepts(&DECLARED_RUN)?
         && let Some(run) = declared_run()
     {
         row.insert("declared_run_ref".into(), run.into());
     }
     if let Some(gitdir) = gitdir {
         bracket(&store, state, &mut row, &gitdir)?;
+        checkout_state(&store, &mut row, &gitdir)?;
     }
     if ["UserPromptSubmit", "Stop", "SessionEnd", "Interrupt"].contains(&text(&row, "event")?) {
         store.release_brackets(text(&row, "session_id")?, nanos_now()?)?;

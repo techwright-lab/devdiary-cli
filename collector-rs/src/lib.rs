@@ -198,6 +198,22 @@ pub fn repository_ref(s: &str) -> bool {
 pub(crate) fn is_uuid(s: &str) -> bool {
     uuid(s)
 }
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+pub(crate) fn is_sha(s: &str) -> bool {
+    hex(s, 40)
+}
+// The server's rule for a short branch name: a token git itself would accept.
+pub(crate) fn branch_name(s: &str) -> bool {
+    token(s)
+        && !s.contains("..")
+        && !s.starts_with(['-', '/'])
+        && !s.ends_with('/')
+        && !s.ends_with(".lock")
+}
 pub(crate) fn declared_run_ref(s: &str) -> bool {
     s.strip_prefix("urn:devdiary:run:").is_some_and(uuid)
 }
@@ -228,7 +244,7 @@ const V1_FIELDS: [&str; 17] = [
     "source",
     "reason",
 ];
-const V2_FIELDS: [&str; 9] = [
+const V2_FIELDS: [&str; 12] = [
     "repository_ref",
     "declared_run_ref",
     "orchestrator",
@@ -238,6 +254,9 @@ const V2_FIELDS: [&str; 9] = [
     "commits",
     "overlap_count",
     "commit_gap",
+    "branch",
+    "head_sha",
+    "checkout_key",
 ];
 const ORCHESTRATOR_REFS: [&str; 3] = [
     "orchestrator_agent_ref",
@@ -324,6 +343,7 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
     if version == 2 {
         orchestrated(&out)?;
         captured(&out)?;
+        checked_out(&out)?;
         if out
             .get("declared_run_ref")
             .is_some_and(|v| !v.as_str().is_some_and(declared_run_ref))
@@ -392,13 +412,7 @@ fn captured(out: &Object) -> Result<()> {
     if let Some(commits) = out.get("commits") {
         let valid = commits.as_array().is_some_and(|shas| {
             (1..=20).contains(&shas.len())
-                && shas.iter().all(|sha| {
-                    sha.as_str().is_some_and(|s| {
-                        s.len() == 40
-                            && s.bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    })
-                })
+                && shas.iter().all(|sha| sha.as_str().is_some_and(is_sha))
         });
         if !valid || out.contains_key("commit_gap") {
             return Err("invalid_commits".into());
@@ -412,6 +426,32 @@ fn captured(out: &Object) -> Result<()> {
             .is_some_and(|g| !matches!(g.as_str(), Some("reflog_rewritten" | "reflog_overflow")))
     {
         return Err("invalid_commits".into());
+    }
+    Ok(())
+}
+
+// A checkout's state is claimable only where a session or a turn starts or
+// ends, inside a known repository.
+fn checked_out(out: &Object) -> Result<()> {
+    type Rule = fn(&str) -> bool;
+    let rules: [(&str, Rule); 3] = [
+        ("branch", branch_name),
+        ("head_sha", is_sha),
+        ("checkout_key", |s| hex(s, 64)),
+    ];
+    if !rules.iter().any(|(field, _)| out.contains_key(*field)) {
+        return Ok(());
+    }
+    let boundary = matches!(
+        out.get("event").and_then(Value::as_str),
+        Some("SessionStart" | "UserPromptSubmit" | "Stop" | "SessionEnd")
+    );
+    let valid = rules.iter().all(|(field, rule)| {
+        out.get(*field)
+            .is_none_or(|value| value.as_str().is_some_and(rule))
+    });
+    if !boundary || !out.contains_key("repository_ref") || !valid {
+        return Err("invalid_checkout_state".into());
     }
     Ok(())
 }

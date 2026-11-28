@@ -363,3 +363,111 @@ fn only_v2_rows_carry_a_declared_run_ref() {
             .is_none()
     );
 }
+
+const BRANCH: &str = "feature/login";
+const HEAD_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+const CHECKOUT_KEY: &str = "89abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
+fn at_checkout(event: &str) -> serde_json::Value {
+    let mut row = local_v2();
+    let fields = row.as_object_mut().unwrap();
+    fields.remove("commits");
+    fields.remove("overlap_count");
+    row["event"] = event.into();
+    row["branch"] = BRANCH.into();
+    row["head_sha"] = HEAD_SHA.into();
+    row["checkout_key"] = CHECKOUT_KEY.into();
+    row
+}
+
+#[test]
+fn v2_checkout_state_rides_only_where_a_session_or_a_turn_starts_or_ends() {
+    let config = installation();
+    for event in ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"] {
+        let wire = frozen(&config, &at_checkout(event)).expect(event);
+        assert_eq!(wire["branch"], BRANCH, "{event}");
+        assert_eq!(wire["head_sha"], HEAD_SHA, "{event}");
+        assert_eq!(wire["checkout_key"], CHECKOUT_KEY, "{event}");
+    }
+    for event in [
+        "PreToolUse",
+        "PostToolUse",
+        "PermissionRequest",
+        "SubagentStart",
+        "SubagentStop",
+    ] {
+        assert!(frozen(&config, &at_checkout(event)).is_none(), "{event}");
+    }
+}
+
+#[test]
+fn v2_checkout_state_keeps_any_part_that_was_read() {
+    let mut row = at_checkout("Stop");
+    row.as_object_mut().unwrap().remove("branch");
+    let wire = frozen(&installation(), &row).unwrap();
+    assert_eq!(wire.get("branch"), None);
+    assert_eq!(wire["head_sha"], HEAD_SHA);
+}
+
+#[test]
+fn v2_refuses_malformed_checkout_state() {
+    let long = "x".repeat(201);
+    for (field, bad) in [
+        ("branch", serde_json::json!("a..b")),
+        ("branch", serde_json::json!("-leading")),
+        ("branch", serde_json::json!("/leading")),
+        ("branch", serde_json::json!("trailing/")),
+        ("branch", serde_json::json!("main.lock")),
+        ("branch", serde_json::json!("has space")),
+        ("branch", serde_json::json!("caf\u{e9}")),
+        ("branch", serde_json::json!("fix#12")),
+        ("branch", serde_json::json!(long)),
+        ("branch", serde_json::json!("")),
+        ("branch", serde_json::json!(1)),
+        ("head_sha", serde_json::json!(&HEAD_SHA[1..])),
+        ("head_sha", serde_json::json!(HEAD_SHA.to_uppercase())),
+        ("head_sha", serde_json::json!([HEAD_SHA])),
+        ("checkout_key", serde_json::json!(&CHECKOUT_KEY[1..])),
+        (
+            "checkout_key",
+            serde_json::json!(CHECKOUT_KEY.to_uppercase()),
+        ),
+        ("checkout_key", serde_json::json!(HEAD_SHA)),
+    ] {
+        let mut row = at_checkout("Stop");
+        row[field] = bad.clone();
+        assert!(frozen(&installation(), &row).is_none(), "{field} {bad}");
+    }
+}
+
+#[test]
+fn v2_checkout_state_needs_a_repository() {
+    let mut row = at_checkout("Stop");
+    let fields = row.as_object_mut().unwrap();
+    for field in [
+        "repository_ref",
+        "orchestrator",
+        "orchestrator_agent_ref",
+        "orchestrator_run_ref",
+        "orchestrator_task_ref",
+    ] {
+        fields.remove(field);
+    }
+    assert!(frozen(&installation(), &row).is_none());
+    for field in ["branch", "head_sha", "checkout_key"] {
+        row.as_object_mut().unwrap().remove(field);
+    }
+    assert!(frozen(&installation(), &row).is_some());
+}
+
+#[test]
+fn only_v2_rows_carry_checkout_state() {
+    let mut config = installation();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    let mut row = at_checkout("Stop");
+    row["schema_version"] = 1.into();
+    let wire = frozen(&config, &row).unwrap();
+    for field in ["branch", "head_sha", "checkout_key"] {
+        assert_eq!(wire.get(field), None, "{field}");
+    }
+}

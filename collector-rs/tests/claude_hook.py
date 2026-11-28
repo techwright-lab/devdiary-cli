@@ -90,6 +90,7 @@ class InstallationFixture:
         self.served_refs = list(self.refs)
         self.served_orchestrators = None
         self.served_declared_run = None
+        self.served_checkout_state = None
         self.served_versions = [1, 2]
         owner = self
 
@@ -116,12 +117,16 @@ class InstallationFixture:
                 }
                 if owner.served_orchestrators is not None:
                     reply["orchestrators"] = owner.served_orchestrators
-                declared = self.headers.get("DevDiary-Scope-Keys")
-                if (
-                    owner.served_declared_run is not None
-                    and declared == "accepts_declared_run_ref"
+                named = [
+                    key.strip()
+                    for key in self.headers.get("DevDiary-Scope-Keys", "").split(",")
+                ]
+                for key, answer in (
+                    ("accepts_declared_run_ref", owner.served_declared_run),
+                    ("accepts_checkout_state", owner.served_checkout_state),
                 ):
-                    reply["accepts_declared_run_ref"] = owner.served_declared_run
+                    if answer is not None and key in named:
+                        reply[key] = answer
                 self.reply(200, reply)
 
             def do_POST(self):
@@ -176,11 +181,22 @@ class InstallationFixture:
         self.opt_in = opt_in
         # Setup refreshes the scope once. Serve what the connection was approved
         # with, so a test's offer still arrives with the first sync.
-        served = self.served_refs, self.served_orchestrators, self.served_declared_run
+        served = (
+            self.served_refs,
+            self.served_orchestrators,
+            self.served_declared_run,
+            self.served_checkout_state,
+        )
         self.served_refs = self.refs
         self.served_orchestrators = self.served_declared_run = None
+        self.served_checkout_state = None
         self.install()
-        self.served_refs, self.served_orchestrators, self.served_declared_run = served
+        (
+            self.served_refs,
+            self.served_orchestrators,
+            self.served_declared_run,
+            self.served_checkout_state,
+        ) = served
         self.outbox = self.connection / "outbox"
         if approved is not None:
             self.approve(list(approved))
@@ -1569,6 +1585,117 @@ class InstallationScopeHookTest(InstallationFixture, unittest.TestCase):
 
 BRACKET_FIELDS = {"commits", "overlap_count", "commit_gap"}
 HOUR_NS = 3_600_000_000_000
+
+
+CHECKOUT_FIELDS = {"branch", "head_sha", "checkout_key"}
+BOUNDARIES = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
+
+
+class CheckoutStateHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self):
+        self.served_checkout_state = True
+        self.connect()
+        self.sync()
+
+    def stop(self, cwd, number=1):
+        self.hook(cwd, tool_use_id=f"tool-{number}", event="Stop")
+
+    def test_each_boundary_names_the_branch_its_commit_and_the_checkout(self):
+        self.accepted()
+        git("-C", self.main, "checkout", "-q", "-b", "feature/login")
+        head = git("-C", self.main, "rev-parse", "HEAD")
+        for number, event in enumerate(BOUNDARIES):
+            self.hook(self.main, tool_use_id=f"tool-{number}", event=event)
+        rows = self.rows()
+        self.assertEqual(
+            [(row["branch"], row["head_sha"]) for row in rows],
+            [("feature/login", head)] * len(BOUNDARIES),
+        )
+        keys = {row["checkout_key"] for row in rows}
+        self.assertEqual(len(keys), 1)
+        self.assertRegex(keys.pop(), r"\A[0-9a-f]{64}\Z")
+
+    def test_other_events_carry_no_checkout_state(self):
+        self.accepted()
+        others = [event for event in EVENTS if event not in BOUNDARIES]
+        for number, event in enumerate(others):
+            self.hook(self.main, tool_use_id=f"tool-{number}", event=event)
+        rows = self.rows()
+        self.assertEqual(len(rows), len(others))
+        for row in rows:
+            self.assertEqual(CHECKOUT_FIELDS & row.keys(), set(), row["event"])
+
+    def test_a_linked_worktree_has_its_own_branch_and_key(self):
+        self.accepted()
+        tree = self.root / "tree"
+        git("-C", self.main, "worktree", "add", "-q", "-b", "side", tree)
+        self.stop(self.main, 1)
+        self.stop(tree, 2)
+        main, side = self.rows()
+        self.assertEqual(
+            main["branch"], git("-C", self.main, "branch", "--show-current")
+        )
+        self.assertEqual(side["branch"], "side")
+        self.assertEqual(main["head_sha"], side["head_sha"])
+        self.assertNotEqual(main["checkout_key"], side["checkout_key"])
+
+    def test_the_commit_follows_a_new_commit_and_a_packed_branch(self):
+        self.accepted()
+        self.stop(self.main, 1)
+        git("-C", self.main, "commit", "-q", "--allow-empty", "-m", "next")
+        self.stop(self.main, 2)
+        git("-C", self.main, "pack-refs", "--all")
+        self.stop(self.main, 3)
+        first, second, packed = (row["head_sha"] for row in self.rows())
+        head = git("-C", self.main, "rev-parse", "HEAD")
+        self.assertNotEqual(first, head)
+        self.assertEqual((second, packed), (head, head))
+
+    def test_a_detached_head_sends_its_commit_and_no_branch(self):
+        self.accepted()
+        git("-C", self.main, "checkout", "-q", "--detach")
+        self.stop(self.main)
+        (row,) = self.rows()
+        self.assertNotIn("branch", row)
+        self.assertEqual(row["head_sha"], git("-C", self.main, "rev-parse", "HEAD"))
+
+    def test_a_branch_name_the_wire_refuses_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        git("-C", self.main, "checkout", "-q", "-b", "fix/#12")
+        self.stop(self.main)
+        (row,) = self.rows()
+        self.assertNotIn("branch", row)
+        self.assertEqual(row["head_sha"], git("-C", self.main, "rev-parse", "HEAD"))
+        self.assertEqual(self.drops(), {})
+
+    def test_the_wire_carries_the_state(self):
+        self.accepted()
+        self.stop(self.main)
+        self.sync()
+        sent = json.loads(self.received[0])
+        self.assertEqual(CHECKOUT_FIELDS - sent.keys(), set())
+
+    def test_no_row_carries_the_state_until_a_refresh_says_true(self):
+        self.connect()
+        self.stop(self.main, 1)
+        self.sync()
+        self.stop(self.main, 2)
+        self.served_checkout_state = False
+        self.sync()
+        self.stop(self.main, 3)
+        self.assertEqual(len(self.received), 2)
+        for raw in self.received:
+            self.assertEqual(CHECKOUT_FIELDS & json.loads(raw).keys(), set())
+        for row in self.rows():
+            self.assertEqual(CHECKOUT_FIELDS & row.keys(), set())
+
+    def test_a_later_reply_without_the_key_stops_the_fields(self):
+        self.accepted()
+        self.served_checkout_state = None
+        self.sync()
+        self.stop(self.main)
+        (row,) = self.rows()
+        self.assertEqual(CHECKOUT_FIELDS & row.keys(), set())
 
 
 class DeclaredRunHookTest(InstallationFixture, unittest.TestCase):

@@ -569,10 +569,10 @@ session and show one run once.
 The scope request lists the optional reply keys this collector understands:
 
 ```text
-DevDiary-Scope-Keys: accepts_declared_run_ref
+DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state
 ```
 
-The server must send `accepts_declared_run_ref` only to a request with that header.
+The server must send an optional key only to a request that names it in that header.
 Older collectors do not send it, and they refuse a scope reply with a key they do not
 know (`scope_refresh_invalid_response`), which keeps their refs and offer stale until
 `upgrade`.
@@ -598,6 +598,29 @@ row can carry it. Schema v1 rows never send it.
 On Claude Code 2.1.314, a stock `claude -p` run passed the variable to the command
 hooks for SessionStart, UserPromptSubmit, PreToolUse, PostToolUse, Stop and
 SessionEnd.
+
+### Branch and commit of the checkout
+
+A session that makes no commit has no commit link to its work. With a `true` answer to
+`accepts_checkout_state` in the scope reply, the hook adds three optional v2 fields to
+a `SessionStart`, `UserPromptSubmit`, `Stop` or `SessionEnd` row in a tracked repository:
+
+- `branch`: the short branch name from the checkout's `HEAD` file. The hook leaves it
+  out when HEAD is detached or when the name does not fit the wire: it must match
+  `[A-Za-z0-9_:./@+-]{1,200}`, have no `..`, not start with `-` or `/`, and not end
+  with `/` or `.lock`.
+- `head_sha`: the commit that HEAD names, 40 hexadecimal characters. The hook reads the
+  branch's file under `refs/heads`, or its line in `packed-refs`.
+- `checkout_key`: a SHA-256 of the git directory's device and inode numbers. It
+  separates two worktrees of one repository. It is the key that the commit bracket
+  already uses on this machine. It holds no path.
+
+The hook reads these files and starts no git process. It leaves out each field that it
+cannot read, and it keeps the row. Tool and subagent rows carry none of the three. The
+answer is saved and withdrawn like the answer for `declared_run_ref`: a missing key or
+`false` turns the fields off, and so does a reply that does not list schema v2. The outbox
+refuses a row with one of these fields until the answer is `true`. A repository with
+reftable storage has no branch file, so its rows carry `checkout_key` only.
 
 No harness can reach the real `~/.claude` or `~/.codex`. Every test module that
 starts a process calls `isolation.guard()` from `setUpModule`: the caller's `HOME`,
@@ -677,7 +700,8 @@ entries and asks before writing them), `devdiary doctor` and `devdiary uninstall
   interruption seams cover durable transitions; no production fault switches exist.
 - The raw allowlist is applied before persistence. Only validated session,
   prompt/tool/child IDs, event-specific model/source/reason/tool name and a local
-  observation timestamp survive. Actor is always unknown; incoming actor claims,
+  observation timestamp survive. The branch, the commit and the checkout key come
+  from the checkout's git directory, not from the hook input. Actor is always unknown; incoming actor claims,
   prompts, transcripts, tool arguments/results and extra fields are discarded.
   CWD must resolve to the exact consented repository or a descendant; sibling
   worktrees and symlink escapes are excluded, without invoking Git.
