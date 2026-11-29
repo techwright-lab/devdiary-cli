@@ -71,9 +71,13 @@ class IsolationTest(unittest.TestCase):
             patch.dict(os.environ, caller),
             patch.object(subprocess, "Popen", unguarded),
         ):
+            os.environ.pop(isolation.LAUNCHCTL, None)
             isolation.guard()
             isolation.guard()
             self.assertIs(subprocess.Popen, isolation.Guarded)
+            self.assertEqual(
+                os.environ[isolation.LAUNCHCTL], isolation.REFUSING_LAUNCHCTL
+            )
             self.assertNotIn("CODEX_HOME", os.environ)
             self.assertNotIn("CLAUDE_CONFIG_DIR", os.environ)
             home = Path(os.environ["HOME"])
@@ -143,6 +147,11 @@ class IsolationTest(unittest.TestCase):
                 self.assertNotIn("CODEX_HOME", env)
                 self.assertNotIn("CLAUDE_CONFIG_DIR", env)
                 isolation.checked(env)
+        for env in built[1:]:
+            with self.subTest(env=env):
+                launchctl = Path(env[isolation.LAUNCHCTL])
+                self.assertEqual(launchctl.parent, self.root / "bin")
+                self.assertTrue(os.access(launchctl, os.X_OK))
 
 
 def setUpModule():

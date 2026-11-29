@@ -22,7 +22,49 @@ const SCOPE_PATH: &str = "/ingest/v1/collector/scope";
 // Collectors older than this header refuse a scope reply with any key they do not
 // know, so the server may send an optional key only when it is listed here.
 const SCOPE_KEYS_HEADER: &str = "DevDiary-Scope-Keys";
-const SCOPE_KEYS: &str = "accepts_declared_run_ref";
+/// Wire fields the hook sends only after a scope reply answers `true` to their key.
+pub(crate) struct Gate {
+    key: &'static str,
+    fields: &'static [&'static str],
+    refusal: &'static str,
+}
+pub(crate) const DECLARED_RUN: Gate = Gate {
+    key: "accepts_declared_run_ref",
+    fields: &["declared_run_ref"],
+    refusal: "declared_run_not_accepted",
+};
+pub(crate) const CHECKOUT_STATE: Gate = Gate {
+    key: "accepts_checkout_state",
+    fields: &["branch", "head_sha", "checkout_key"],
+    refusal: "checkout_state_not_accepted",
+};
+pub(crate) const PROMPT_FACTS: Gate = Gate {
+    key: "accepts_prompt_origin",
+    fields: &["prompt_origin", "prompt_repeat"],
+    refusal: "prompt_facts_not_accepted",
+};
+pub(crate) const SESSION_MODE: Gate = Gate {
+    key: "accepts_session_mode",
+    fields: &[
+        "permission_mode",
+        "effort",
+        "session_attended",
+        "entrypoint",
+    ],
+    refusal: "session_mode_not_accepted",
+};
+pub(crate) const TOOL_TIMING: Gate = Gate {
+    key: "accepts_tool_timing",
+    fields: &["duration_ms", "interrupted"],
+    refusal: "tool_timing_not_accepted",
+};
+const GATES: [&Gate; 5] = [
+    &DECLARED_RUN,
+    &CHECKOUT_STATE,
+    &PROMPT_FACTS,
+    &SESSION_MODE,
+    &TOOL_TIMING,
+];
 // Delivered IDs are kept so a late duplicate hook firing is still deduplicated
 // instead of being resent as a conflicting observation.
 const TOMBSTONES: i64 = 4000;
@@ -38,7 +80,12 @@ const FOLD_TABLE: &str = "CREATE TABLE IF NOT EXISTS drops_folded (singleton INT
 const SELF_TESTS: i64 = 10;
 const MARKS_TABLE: &str = "CREATE TABLE IF NOT EXISTS bracket_marks (session_id TEXT NOT NULL, tool_use_id TEXT NOT NULL, checkout_key TEXT NOT NULL, offset INTEGER NOT NULL, ino INTEGER NOT NULL, opened_at INTEGER NOT NULL, closed_at INTEGER, PRIMARY KEY(session_id, tool_use_id)) WITHOUT ROWID;";
 const SCOPE_FAILURE_TABLE: &str = "CREATE TABLE IF NOT EXISTS scope_refresh_failure (singleton INTEGER PRIMARY KEY CHECK(singleton=1), code TEXT NOT NULL);";
-const DECLARED_RUN_TABLE: &str = "CREATE TABLE IF NOT EXISTS declared_run_accepted (singleton INTEGER PRIMARY KEY CHECK(singleton=1));";
+const GATES_TABLE: &str =
+    "CREATE TABLE IF NOT EXISTS accepted_keys (key TEXT PRIMARY KEY) WITHOUT ROWID;";
+const PROMPTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS prompt_counts (session_id TEXT NOT NULL, prompt_id TEXT NOT NULL, count INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(session_id, prompt_id)) WITHOUT ROWID;";
+// Releases up to 0.6.1 kept the one answer they knew in a table of its own.
+const GATES_FROM_0_6: &str = "INSERT OR IGNORE INTO accepted_keys SELECT 'accepts_declared_run_ref' FROM declared_run_accepted;
+    DROP TABLE declared_run_accepted;";
 const OFFER_REFUSED: &str = "scope_refresh_offer_refused";
 const MARK_TTL_NANOS: i64 = 6 * 3_600_000_000_000;
 const MAX_MARKS: i64 = 256;
@@ -278,7 +325,18 @@ impl Store {
         tx.execute_batch(FOLD_TABLE)?;
         tx.execute_batch(MARKS_TABLE)?;
         tx.execute_batch(SCOPE_FAILURE_TABLE)?;
-        tx.execute_batch(DECLARED_RUN_TABLE)?;
+        tx.execute_batch(GATES_TABLE)?;
+        tx.execute_batch(PROMPTS_TABLE)?;
+        let earlier = tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='declared_run_accepted'",
+                [],
+                |_| Ok(()),
+            )
+            .optional()?;
+        if earlier.is_some() {
+            tx.execute_batch(GATES_FROM_0_6)?;
+        }
         tx.commit()?;
         File::open(state)?.sync_all()?;
         Ok(Self { db, config })
@@ -299,27 +357,33 @@ impl Store {
         };
         Ok(())
     }
-    pub fn accepts_declared_run(&self) -> Result<bool> {
+    pub(crate) fn accepts(&self, gate: &Gate) -> Result<bool> {
         Ok(self
             .db
-            .query_row("SELECT 1 FROM declared_run_accepted", [], |_| Ok(()))
+            .query_row(
+                "SELECT 1 FROM accepted_keys WHERE key=?",
+                [gate.key],
+                |_| Ok(()),
+            )
             .optional()?
             .is_some())
     }
-    fn note_declared_run(&self, accepted: bool) -> Result<()> {
-        let change = if accepted {
-            "INSERT OR REPLACE INTO declared_run_accepted(singleton) VALUES(1)"
-        } else {
-            "DELETE FROM declared_run_accepted"
-        };
-        self.db.execute(change, [])?;
+    fn note_accepted(&self, keys: &[&str]) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM accepted_keys", [])?;
+        for key in keys {
+            tx.execute("INSERT INTO accepted_keys(key) VALUES(?)", [key])?;
+        }
+        tx.commit()?;
         Ok(())
     }
     pub fn collect(&mut self, raw: &[u8]) -> Result<()> {
         let payload = freeze(raw, &self.config)?;
         let parsed = crate::object(&payload)?;
-        if parsed.contains_key("declared_run_ref") && !self.accepts_declared_run()? {
-            return Err("declared_run_not_accepted".into());
+        for gate in GATES {
+            if gate.fields.iter().any(|field| parsed.contains_key(*field)) && !self.accepts(gate)? {
+                return Err(gate.refusal.into());
+            }
         }
         if crate::text(&parsed, "session_id")?.starts_with(crate::claude::SELF_TEST) {
             return Err("reserved_session".into());
@@ -453,6 +517,30 @@ impl Store {
         };
         tx.commit()?;
         Ok(result)
+    }
+    /// How many prompts this turn has had, this one included. A harness sends a
+    /// later input of a running turn under that turn's prompt ID.
+    pub fn count_prompt(&self, session_id: &str, prompt_id: &str, at: i64) -> Result<u64> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM prompt_counts WHERE at<?",
+            [at - MARK_TTL_NANOS],
+        )?;
+        tx.execute(
+            "INSERT INTO prompt_counts(session_id,prompt_id,count,at) VALUES(?,?,1,?) ON CONFLICT(session_id,prompt_id) DO UPDATE SET count=count+1, at=excluded.at",
+            params![session_id, prompt_id, at],
+        )?;
+        tx.execute(
+            "DELETE FROM prompt_counts WHERE (session_id,prompt_id) IN (SELECT session_id,prompt_id FROM prompt_counts ORDER BY at DESC LIMIT -1 OFFSET ?)",
+            [MAX_MARKS],
+        )?;
+        let count: i64 = tx.query_row(
+            "SELECT count FROM prompt_counts WHERE session_id=? AND prompt_id=?",
+            params![session_id, prompt_id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+        Ok(count as u64)
     }
     /// An unclosed call may still be waiting for permission, so it counts as
     /// overlap until its session's turn ends; a Post after that links nothing.
@@ -755,7 +843,7 @@ fn refresh_scope(
         .get(url)
         .bearer_auth(key)
         .header("Accept", "application/json")
-        .header(SCOPE_KEYS_HEADER, SCOPE_KEYS)
+        .header(SCOPE_KEYS_HEADER, GATES.map(|gate| gate.key).join(", "))
         .send()
     else {
         return Ok(Some("scope_refresh_network_failure"));
@@ -807,14 +895,14 @@ fn refresh_scope(
         orchestrators::save_offer(state, &offer)?;
     }
     if !refused {
-        store.note_declared_run(reply.accepts_declared_run)?;
+        store.note_accepted(&reply.accepted)?;
     }
     Ok(refused.then_some(OFFER_REFUSED))
 }
 struct ScopeReply {
     refs: Vec<String>,
     offer: Option<serde_json::Value>,
-    accepts_declared_run: bool,
+    accepted: Vec<&'static str>,
 }
 fn scope_reply(raw: &[u8], config: &Object) -> Result<ScopeReply> {
     serde_json::from_slice::<crate::claude::UniqueKeys>(raw)?;
@@ -827,10 +915,13 @@ fn scope_reply(raw: &[u8], config: &Object) -> Result<ScopeReply> {
         "observation_schema_versions",
     ];
     let offer = doc.get("orchestrators").map(orchestrators::offer);
-    let declared_run = doc.get("accepts_declared_run_ref");
-    let optional = usize::from(offer.is_some()) + usize::from(declared_run.is_some());
+    let answers: Vec<_> = GATES
+        .iter()
+        .filter_map(|gate| doc.get(gate.key).map(|answer| (gate.key, answer)))
+        .collect();
+    let optional = usize::from(offer.is_some()) + answers.len();
     if doc.len() != keys.len() + optional
-        || declared_run.is_some_and(|answer| !answer.is_boolean())
+        || answers.iter().any(|(_, answer)| !answer.is_boolean())
         || keys.iter().any(|k| !doc.contains_key(*k))
         || doc["schema_version"] != serde_json::json!(1)
         || doc.get("collector_ref") != config.get("collector_ref")
@@ -845,7 +936,11 @@ fn scope_reply(raw: &[u8], config: &Object) -> Result<ScopeReply> {
     Ok(ScopeReply {
         refs: repository_refs(&doc["repository_refs"])?,
         offer,
-        accepts_declared_run: v2 && declared_run == Some(&serde_json::Value::Bool(true)),
+        accepted: answers
+            .iter()
+            .filter(|(_, answer)| v2 && **answer == serde_json::Value::Bool(true))
+            .map(|(key, _)| *key)
+            .collect(),
     })
 }
 pub(crate) fn accepted_versions(
@@ -950,6 +1045,94 @@ mod tests {
         }
     }
     const MARK: Mark = Mark { offset: 7, ino: 9 };
+
+    #[test]
+    fn an_outbox_from_0_6_keeps_its_declared_run_answer() {
+        let (dir, store) = store();
+        store
+            .db
+            .execute_batch(
+                "DROP TABLE accepted_keys;
+                 CREATE TABLE declared_run_accepted (singleton INTEGER PRIMARY KEY CHECK(singleton=1));
+                 INSERT INTO declared_run_accepted VALUES(1);",
+            )
+            .unwrap();
+        drop(store);
+        let store = Store::open(&dir.path().join("state"), None).unwrap();
+        assert!(store.accepts(&DECLARED_RUN).unwrap());
+        assert!(!store.accepts(&CHECKOUT_STATE).unwrap());
+        let kept: i64 = store
+            .db
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE name='declared_run_accepted'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kept, 0);
+    }
+
+    #[test]
+    fn prompts_are_counted_for_each_turn_of_each_session() {
+        let (_dir, store) = store();
+        assert_eq!(store.count_prompt("s1", "p1", 10).unwrap(), 1);
+        assert_eq!(store.count_prompt("s1", "p1", 11).unwrap(), 2);
+        assert_eq!(store.count_prompt("s1", "p2", 12).unwrap(), 1);
+        assert_eq!(store.count_prompt("s2", "p1", 13).unwrap(), 1);
+        assert_eq!(store.count_prompt("s1", "p1", 14).unwrap(), 3);
+    }
+
+    #[test]
+    fn a_prompt_count_older_than_six_hours_starts_again() {
+        let (_dir, store) = store();
+        assert_eq!(store.count_prompt("s1", "p1", 10).unwrap(), 1);
+        assert_eq!(
+            store.count_prompt("s1", "p1", 11 + MARK_TTL_NANOS).unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn prompt_counts_are_capped_and_keep_the_newest_turns() {
+        let (_dir, store) = store();
+        for turn in 0..MAX_MARKS + 5 {
+            store.count_prompt("s1", &format!("p{turn}"), turn).unwrap();
+        }
+        let kept: i64 = store
+            .db
+            .query_row("SELECT count(*) FROM prompt_counts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, MAX_MARKS);
+        let newest = format!("p{}", MAX_MARKS + 4);
+        assert_eq!(store.count_prompt("s1", &newest, MAX_MARKS + 5).unwrap(), 2);
+        assert_eq!(store.count_prompt("s1", "p0", MAX_MARKS + 6).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_gated_field_is_refused_until_its_key_is_accepted() {
+        let (_dir, mut store) = store();
+        let mut row: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../tests/fixtures/local-observation-v2.json"
+        ))
+        .unwrap();
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("commits");
+        fields.remove("overlap_count");
+        row["event"] = "Stop".into();
+        row["branch"] = "main".into();
+        let raw = serde_json::to_vec(&row).unwrap();
+        assert_eq!(
+            store.collect(&raw).unwrap_err().to_string(),
+            "checkout_state_not_accepted"
+        );
+        store.note_accepted(&[DECLARED_RUN.key]).unwrap();
+        assert!(store.collect(&raw).is_err());
+        store
+            .note_accepted(&[DECLARED_RUN.key, CHECKOUT_STATE.key])
+            .unwrap();
+        store.collect(&raw).unwrap();
+        assert_eq!(store.counts().unwrap().0, 1);
+    }
 
     #[test]
     fn a_connection_waits_out_a_six_hundred_millisecond_write_lock() {

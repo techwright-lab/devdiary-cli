@@ -74,6 +74,16 @@ def git(*args, identity=GIT_IDENTITY):
     )
 
 
+# The fixture attribute that holds the scope reply's answer for each key.
+GATES = {
+    "served_declared_run": "accepts_declared_run_ref",
+    "served_checkout_state": "accepts_checkout_state",
+    "served_prompt_facts": "accepts_prompt_origin",
+    "served_session_mode": "accepts_session_mode",
+    "served_tool_timing": "accepts_tool_timing",
+}
+
+
 class InstallationFixture:
     """An installation-scope connection built locally against a fake ingest server."""
 
@@ -89,7 +99,8 @@ class InstallationFixture:
         self.received = []
         self.served_refs = list(self.refs)
         self.served_orchestrators = None
-        self.served_declared_run = None
+        for served in GATES:
+            setattr(self, served, None)
         self.served_versions = [1, 2]
         owner = self
 
@@ -116,12 +127,14 @@ class InstallationFixture:
                 }
                 if owner.served_orchestrators is not None:
                     reply["orchestrators"] = owner.served_orchestrators
-                declared = self.headers.get("DevDiary-Scope-Keys")
-                if (
-                    owner.served_declared_run is not None
-                    and declared == "accepts_declared_run_ref"
-                ):
-                    reply["accepts_declared_run_ref"] = owner.served_declared_run
+                named = [
+                    key.strip()
+                    for key in self.headers.get("DevDiary-Scope-Keys", "").split(",")
+                ]
+                for served, key in GATES.items():
+                    answer = getattr(owner, served)
+                    if answer is not None and key in named:
+                        reply[key] = answer
                 self.reply(200, reply)
 
             def do_POST(self):
@@ -176,11 +189,14 @@ class InstallationFixture:
         self.opt_in = opt_in
         # Setup refreshes the scope once. Serve what the connection was approved
         # with, so a test's offer still arrives with the first sync.
-        served = self.served_refs, self.served_orchestrators, self.served_declared_run
+        names = ("served_refs", "served_orchestrators", *GATES)
+        served = {name: getattr(self, name) for name in names}
         self.served_refs = self.refs
-        self.served_orchestrators = self.served_declared_run = None
+        for name in names[1:]:
+            setattr(self, name, None)
         self.install()
-        self.served_refs, self.served_orchestrators, self.served_declared_run = served
+        for name, value in served.items():
+            setattr(self, name, value)
         self.outbox = self.connection / "outbox"
         if approved is not None:
             self.approve(list(approved))
@@ -259,6 +275,7 @@ class InstallationFixture:
         event="PostToolUse",
         session="session-1",
         tool="Bash",
+        fields=None,
         **env,
     ):
         event = {
@@ -268,6 +285,7 @@ class InstallationFixture:
             "tool_use_id": tool_use_id,
             "tool_name": tool,
             "tool_input": {"command": "PRIVATE_SENTINEL"},
+            **(fields or {}),
         }
         result = self.run_collector(
             "hook",
@@ -1571,6 +1589,391 @@ BRACKET_FIELDS = {"commits", "overlap_count", "commit_gap"}
 HOUR_NS = 3_600_000_000_000
 
 
+MODE_FIELDS = {"permission_mode", "effort", "session_attended", "entrypoint"}
+TIMING_FIELDS = {"duration_ms", "interrupted"}
+ATTENDED = {"CLAUDE_CODE_SESSION_ATTENDED": "1", "CLAUDE_CODE_ENTRYPOINT": "cli"}
+# A suite started from inside Claude Code inherits both variables.
+NO_HINTS = {"CLAUDE_CODE_SESSION_ATTENDED": "", "CLAUDE_CODE_ENTRYPOINT": ""}
+
+
+class SessionModeHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self):
+        self.served_session_mode = True
+        self.connect()
+        self.sync()
+
+    def mode(self, row):
+        return {field: row[field] for field in MODE_FIELDS if field in row}
+
+    def test_a_row_carries_the_mode_the_effort_and_the_two_hints(self):
+        self.accepted()
+        self.hook(
+            self.main,
+            event="Stop",
+            fields={"permission_mode": "acceptEdits", "effort": {"level": "xhigh"}},
+            **ATTENDED,
+        )
+        self.assertEqual(
+            self.mode(self.rows()[0]),
+            {
+                "permission_mode": "acceptEdits",
+                "effort": "xhigh",
+                "session_attended": True,
+                "entrypoint": "cli",
+            },
+        )
+
+    def test_a_headless_session_is_not_attended(self):
+        self.accepted()
+        self.hook(
+            self.main,
+            event="SessionStart",
+            CLAUDE_CODE_SESSION_ATTENDED="0",
+            CLAUDE_CODE_ENTRYPOINT="sdk-cli",
+        )
+        self.assertEqual(
+            self.mode(self.rows()[0]),
+            {"session_attended": False, "entrypoint": "sdk-cli"},
+        )
+
+    def test_an_event_without_a_field_sends_none_and_keeps_its_row(self):
+        self.accepted()
+        self.hook(self.main, event="SessionStart", **NO_HINTS)
+        self.assertEqual(self.mode(self.rows()[0]), {})
+
+    def test_a_value_the_wire_refuses_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        self.hook(
+            self.main,
+            event="Stop",
+            fields={"permission_mode": "", "effort": {"level": "very high"}},
+            CLAUDE_CODE_SESSION_ATTENDED="yes",
+            CLAUDE_CODE_ENTRYPOINT="has space",
+        )
+        self.hook(
+            self.main,
+            tool_use_id="tool-2",
+            event="Stop",
+            fields={"permission_mode": 7, "effort": "high"},
+            **NO_HINTS,
+        )
+        self.assertEqual([self.mode(row) for row in self.rows()], [{}, {}])
+        self.assertEqual(self.drops(), {})
+
+    def test_the_wire_carries_the_mode(self):
+        self.accepted()
+        self.hook(
+            self.main, event="Stop", fields={"permission_mode": "plan"}, **ATTENDED
+        )
+        self.sync()
+        sent = json.loads(self.received[0])
+        self.assertEqual(sent["permission_mode"], "plan")
+        self.assertIs(sent["session_attended"], True)
+
+    def test_no_row_carries_the_mode_until_a_refresh_says_true(self):
+        self.connect()
+        fields = {"permission_mode": "plan", "effort": {"level": "low"}}
+        self.hook(self.main, event="Stop", fields=fields, **ATTENDED)
+        self.served_session_mode = False
+        self.sync()
+        self.hook(
+            self.main, tool_use_id="tool-2", event="Stop", fields=fields, **ATTENDED
+        )
+        self.assertEqual([self.mode(row) for row in self.rows()], [{}])
+        self.assertEqual(MODE_FIELDS & json.loads(self.received[0]).keys(), set())
+
+
+class ToolTimingHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self):
+        self.served_tool_timing = True
+        self.connect()
+        self.sync()
+
+    def timing(self):
+        return [
+            {field: row[field] for field in TIMING_FIELDS if field in row}
+            for row in self.rows()
+        ]
+
+    def test_the_row_that_closes_a_call_carries_its_run_time(self):
+        self.accepted()
+        self.hook(self.main, event="PreToolUse", fields={"duration_ms": 9})
+        self.hook(self.main, event="PostToolUse", fields={"duration_ms": 1587})
+        self.assertEqual(self.timing(), [{}, {"duration_ms": 1587}])
+
+    def test_a_failed_call_says_whether_the_person_stopped_it(self):
+        self.accepted()
+        for number, stopped in enumerate((True, False)):
+            self.hook(
+                self.main,
+                tool_use_id=f"tool-{number}",
+                event="PostToolUseFailure",
+                fields={"duration_ms": 12, "is_interrupt": stopped},
+            )
+        self.hook(
+            self.main,
+            tool_use_id="tool-9",
+            event="PostToolUse",
+            fields={"is_interrupt": True},
+        )
+        self.assertEqual(
+            self.timing(),
+            [
+                {"duration_ms": 12, "interrupted": True},
+                {"duration_ms": 12, "interrupted": False},
+                {},
+            ],
+        )
+
+    def test_a_time_the_wire_refuses_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        for number, bad in enumerate((86_400_001, -1, 1.5, "12", None)):
+            self.hook(
+                self.main,
+                tool_use_id=f"tool-{number}",
+                event="PostToolUse",
+                fields={"duration_ms": bad},
+            )
+        self.assertEqual(self.timing(), [{}] * 5)
+        self.assertEqual(self.drops(), {})
+
+    def test_no_row_carries_the_time_until_a_refresh_says_true(self):
+        self.connect()
+        self.hook(self.main, event="PostToolUse", fields={"duration_ms": 5})
+        self.assertEqual(self.timing(), [{}])
+
+
+PROMPT_FIELDS = {"prompt_origin", "prompt_repeat"}
+REPORT = "<task-notification>\n<task-id>PRIVATE_SENTINEL</task-id>"
+
+
+class PromptFactsHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self):
+        self.served_prompt_facts = True
+        self.connect()
+        self.sync()
+
+    def prompt(self, text="PRIVATE_SENTINEL do it", prompt_id="prompt-1", **more):
+        self.hook(
+            self.main,
+            event="UserPromptSubmit",
+            fields={"prompt": text, "prompt_id": prompt_id},
+            **more,
+        )
+
+    def facts(self):
+        return [
+            (row.get("prompt_origin"), row.get("prompt_repeat")) for row in self.rows()
+        ]
+
+    def test_a_later_prompt_of_a_turn_is_a_numbered_row_and_not_a_drop(self):
+        self.accepted()
+        for _ in range(3):
+            self.prompt()
+        self.prompt(prompt_id="prompt-2")
+        self.assertEqual(
+            self.facts(), [(None, None), (None, 2), (None, 3), (None, None)]
+        )
+        rows = self.rows()
+        self.assertEqual(len({row["observation_id"] for row in rows}), 4)
+        self.assertEqual({row["prompt_id"] for row in rows[:3]}, {"prompt-1"})
+        self.assertEqual(self.drops(), {})
+
+    def test_another_session_counts_its_own_turns(self):
+        self.accepted()
+        self.prompt()
+        self.prompt(session="session-2")
+        self.prompt(session="session-2")
+        self.assertEqual(self.facts(), [(None, None), (None, None), (None, 2)])
+
+    def test_a_background_report_is_the_harness_s_prompt(self):
+        self.accepted()
+        self.prompt(REPORT, "prompt-1")
+        self.prompt("PRIVATE_SENTINEL " + REPORT, "prompt-2")
+        self.prompt("", "prompt-3")
+        self.prompt({"text": REPORT}, "prompt-4")
+        self.assertEqual(
+            self.facts(), [("harness", None), (None, None), (None, None), (None, None)]
+        )
+
+    def test_a_report_that_joins_a_turn_is_both(self):
+        self.accepted()
+        self.prompt()
+        self.prompt(REPORT)
+        self.assertEqual(self.facts(), [(None, None), ("harness", 2)])
+
+    def test_no_prompt_text_reaches_the_outbox_or_the_wire(self):
+        self.accepted()
+        self.prompt(REPORT)
+        self.prompt()
+        self.sync()
+        stored = (self.outbox / "collector-rust-v1.sqlite3").read_bytes()
+        for raw in (stored, *self.received):
+            self.assertNotIn(b"PRIVATE_SENTINEL", raw)
+            self.assertNotIn(b"task-notification", raw)
+
+    def test_the_wire_carries_the_facts(self):
+        self.accepted()
+        self.prompt()
+        self.prompt(REPORT)
+        self.sync()
+        sent = [json.loads(raw) for raw in self.received]
+        self.assertEqual(
+            [(row.get("prompt_origin"), row.get("prompt_repeat")) for row in sent],
+            [(None, None), ("harness", 2)],
+        )
+
+    def test_other_events_carry_no_prompt_facts(self):
+        self.accepted()
+        for number, event in enumerate(e for e in EVENTS if e != "UserPromptSubmit"):
+            self.hook(
+                self.main,
+                tool_use_id=f"tool-{number}",
+                event=event,
+                fields={"prompt": REPORT, "prompt_id": "prompt-1"},
+            )
+        for row in self.rows():
+            self.assertEqual(PROMPT_FIELDS & row.keys(), set(), row["event"])
+
+    def test_until_a_refresh_says_true_a_later_prompt_is_a_conflict_as_before(self):
+        self.connect()
+        self.prompt(REPORT)
+        self.prompt()
+        self.assertEqual(self.facts(), [(None, None)])
+        self.assertEqual(self.drops(), {"observation_conflict": 1})
+
+    def test_a_later_false_stops_the_facts(self):
+        self.accepted()
+        self.served_prompt_facts = False
+        self.sync()
+        self.prompt(REPORT)
+        self.assertEqual(self.facts(), [(None, None)])
+
+    def test_past_the_wire_s_limit_a_prompt_is_a_conflict(self):
+        self.accepted()
+        self.prompt()
+        with sqlite3.connect(self.outbox / "collector-rust-v1.sqlite3") as db:
+            db.execute("UPDATE prompt_counts SET count=63")
+        self.prompt()
+        self.prompt()
+        self.assertEqual(self.facts(), [(None, None), (None, 64)])
+        self.assertEqual(self.drops(), {"observation_conflict": 1})
+
+
+CHECKOUT_FIELDS = {"branch", "head_sha", "checkout_key"}
+BOUNDARIES = ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
+
+
+class CheckoutStateHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self):
+        self.served_checkout_state = True
+        self.connect()
+        self.sync()
+
+    def stop(self, cwd, number=1):
+        self.hook(cwd, tool_use_id=f"tool-{number}", event="Stop")
+
+    def test_each_boundary_names_the_branch_its_commit_and_the_checkout(self):
+        self.accepted()
+        git("-C", self.main, "checkout", "-q", "-b", "feature/login")
+        head = git("-C", self.main, "rev-parse", "HEAD")
+        for number, event in enumerate(BOUNDARIES):
+            self.hook(self.main, tool_use_id=f"tool-{number}", event=event)
+        rows = self.rows()
+        self.assertEqual(
+            [(row["branch"], row["head_sha"]) for row in rows],
+            [("feature/login", head)] * len(BOUNDARIES),
+        )
+        keys = {row["checkout_key"] for row in rows}
+        self.assertEqual(len(keys), 1)
+        self.assertRegex(keys.pop(), r"\A[0-9a-f]{64}\Z")
+
+    def test_other_events_carry_no_checkout_state(self):
+        self.accepted()
+        others = [event for event in EVENTS if event not in BOUNDARIES]
+        for number, event in enumerate(others):
+            self.hook(self.main, tool_use_id=f"tool-{number}", event=event)
+        rows = self.rows()
+        self.assertEqual(len(rows), len(others))
+        for row in rows:
+            self.assertEqual(CHECKOUT_FIELDS & row.keys(), set(), row["event"])
+
+    def test_a_linked_worktree_has_its_own_branch_and_key(self):
+        self.accepted()
+        tree = self.root / "tree"
+        git("-C", self.main, "worktree", "add", "-q", "-b", "side", tree)
+        self.stop(self.main, 1)
+        self.stop(tree, 2)
+        main, side = self.rows()
+        self.assertEqual(
+            main["branch"], git("-C", self.main, "branch", "--show-current")
+        )
+        self.assertEqual(side["branch"], "side")
+        self.assertEqual(main["head_sha"], side["head_sha"])
+        self.assertNotEqual(main["checkout_key"], side["checkout_key"])
+
+    def test_the_commit_follows_a_new_commit_and_a_packed_branch(self):
+        self.accepted()
+        self.stop(self.main, 1)
+        git("-C", self.main, "commit", "-q", "--allow-empty", "-m", "next")
+        self.stop(self.main, 2)
+        git("-C", self.main, "pack-refs", "--all")
+        self.stop(self.main, 3)
+        first, second, packed = (row["head_sha"] for row in self.rows())
+        head = git("-C", self.main, "rev-parse", "HEAD")
+        self.assertNotEqual(first, head)
+        self.assertEqual((second, packed), (head, head))
+
+    def test_a_detached_head_sends_its_commit_and_no_branch(self):
+        self.accepted()
+        git("-C", self.main, "checkout", "-q", "--detach")
+        self.stop(self.main)
+        (row,) = self.rows()
+        self.assertNotIn("branch", row)
+        self.assertEqual(row["head_sha"], git("-C", self.main, "rev-parse", "HEAD"))
+
+    def test_a_branch_name_the_wire_refuses_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        head = git("-C", self.main, "rev-parse", "HEAD")
+        for number, name in enumerate(("fix/#12", "refs/topic", "refs/heads/main")):
+            git("-C", self.main, "checkout", "-q", "-b", name)
+            self.stop(self.main, number)
+        for row in self.rows():
+            self.assertNotIn("branch", row)
+            self.assertEqual(row["head_sha"], head)
+        self.assertEqual(len(self.rows()), 3)
+        self.assertEqual(self.drops(), {})
+
+    def test_the_wire_carries_the_state(self):
+        self.accepted()
+        self.stop(self.main)
+        self.sync()
+        sent = json.loads(self.received[0])
+        self.assertEqual(CHECKOUT_FIELDS - sent.keys(), set())
+
+    def test_no_row_carries_the_state_until_a_refresh_says_true(self):
+        self.connect()
+        self.stop(self.main, 1)
+        self.sync()
+        self.stop(self.main, 2)
+        self.served_checkout_state = False
+        self.sync()
+        self.stop(self.main, 3)
+        self.assertEqual(len(self.received), 2)
+        for raw in self.received:
+            self.assertEqual(CHECKOUT_FIELDS & json.loads(raw).keys(), set())
+        for row in self.rows():
+            self.assertEqual(CHECKOUT_FIELDS & row.keys(), set())
+
+    def test_a_later_reply_without_the_key_stops_the_fields(self):
+        self.accepted()
+        self.served_checkout_state = None
+        self.sync()
+        self.stop(self.main)
+        (row,) = self.rows()
+        self.assertEqual(CHECKOUT_FIELDS & row.keys(), set())
+
+
 class DeclaredRunHookTest(InstallationFixture, unittest.TestCase):
     def accepted(self, **connect):
         self.served_declared_run = True
@@ -1695,6 +2098,19 @@ class DeclaredRunHookTest(InstallationFixture, unittest.TestCase):
         self.assertEqual(self.declared(), [None])
 
 
+# What each row holds, in a repository or not.
+PLAIN_ROW = {
+    "schema_version",
+    "observation_id",
+    "installation_id",
+    "runtime",
+    "session_id",
+    "event",
+    "observed_at",
+    "attribution_basis",
+}
+
+
 class OutsideReposHookTest(InstallationFixture, unittest.TestCase):
     def consent(self):
         consent = self.outbox / "record-outside-repos"
@@ -1721,6 +2137,42 @@ class OutsideReposHookTest(InstallationFixture, unittest.TestCase):
         row = self.rows()[0]
         self.assertNotIn("repository_ref", row)
         self.assertNotIn(str(folder), json.dumps(row))
+
+    def test_a_row_outside_a_repository_holds_the_event_the_time_and_the_tool(self):
+        for served in GATES:
+            setattr(self, served, True)
+        self.connect()
+        self.sync()
+        self.consent()
+        folder = self.plain_folder()
+        facts = {
+            "prompt_id": "prompt-1",
+            "prompt": "<task-notification> PRIVATE_SENTINEL",
+            "permission_mode": "auto",
+            "effort": {"level": "low"},
+            "duration_ms": 12,
+            "is_interrupt": True,
+        }
+        events = ("UserPromptSubmit", "UserPromptSubmit", "PostToolUse", "Stop")
+        for number, event in enumerate(events):
+            self.hook(
+                folder,
+                tool_use_id=f"tool-{number}",
+                event=event,
+                fields=facts,
+                CLAUDE_CODE_SESSION_ATTENDED="1",
+                CLAUDE_CODE_ENTRYPOINT="cli",
+            )
+        rows = self.rows()
+        # A later prompt of the turn has the ID of the first, as before the facts.
+        self.assertEqual(
+            [row["event"] for row in rows], ["UserPromptSubmit", "PostToolUse", "Stop"]
+        )
+        for row in rows:
+            self.assertEqual(
+                row.keys() - {"prompt_id", "tool_use_id", "tool_name"}, PLAIN_ROW
+            )
+        self.assertEqual(self.drops(), {"observation_conflict": 1})
 
     def test_owner_consent_does_not_admit_a_named_run(self):
         self.connect(opt_in=False)

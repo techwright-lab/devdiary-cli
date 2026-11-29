@@ -68,7 +68,9 @@ fn refresh_over(saved: &str, status: u16, raw: String, want: Want, length: usize
         let mut request = [0; 8192];
         let request_bytes = socket.read(&mut request).unwrap();
         let sent = String::from_utf8_lossy(&request[..request_bytes]).to_ascii_lowercase();
-        assert!(sent.contains("\r\ndevdiary-scope-keys: accepts_declared_run_ref\r\n"));
+        assert!(sent.contains(
+            "\r\ndevdiary-scope-keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing\r\n"
+        ));
         if status == 0 {
             return;
         }
@@ -236,26 +238,42 @@ fn scope_compatibility_refuses_version_lists_pairing_refuses() {
         refresh(200, p, INVALID);
     }
 }
+const GATE_KEYS: [&str; 5] = [
+    "accepts_declared_run_ref",
+    "accepts_checkout_state",
+    "accepts_prompt_origin",
+    "accepts_session_mode",
+    "accepts_tool_timing",
+];
 #[test]
-fn scope_compatibility_declared_run_answer() {
-    for answer in [json!(true), json!(false)] {
-        let mut p = payload();
-        p["accepts_declared_run_ref"] = answer;
-        refresh(200, p, Applied);
+fn scope_compatibility_gate_answer() {
+    for key in GATE_KEYS {
+        for answer in [json!(true), json!(false)] {
+            let mut p = payload();
+            p[key] = answer;
+            refresh(200, p, Applied);
+        }
     }
+    let mut p = payload();
+    for key in GATE_KEYS {
+        p[key] = json!(true);
+    }
+    refresh(200, p, Applied);
 }
 #[test]
-fn scope_compatibility_declared_run_answer_must_be_boolean() {
-    for answer in [
-        json!(null),
-        json!("true"),
-        json!(1),
-        json!([true]),
-        json!({}),
-    ] {
-        let mut p = payload();
-        p["accepts_declared_run_ref"] = answer;
-        refresh(200, p, INVALID);
+fn scope_compatibility_gate_answer_must_be_boolean() {
+    for key in GATE_KEYS {
+        for answer in [
+            json!(null),
+            json!("true"),
+            json!(1),
+            json!([true]),
+            json!({}),
+        ] {
+            let mut p = payload();
+            p[key] = answer;
+            refresh(200, p, INVALID);
+        }
     }
 }
 #[test]

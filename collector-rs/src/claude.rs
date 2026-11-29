@@ -12,7 +12,10 @@ use crate::{
     orchestrators::{self, Declared},
     ordered::{self, Json},
     reflog::{self, Appended},
-    store::{Bracket, FINGERPRINT, SETTINGS_LOCK, Store, create_private, owner_writable, private},
+    store::{
+        Bracket, CHECKOUT_STATE, DECLARED_RUN, FINGERPRINT, PROMPT_FACTS, SESSION_MODE,
+        SETTINGS_LOCK, Store, TOOL_TIMING, create_private, owner_writable, private,
+    },
     text, token,
     vendor::Vendor,
 };
@@ -1136,7 +1139,7 @@ fn without(p: &Object, raw: &[u8]) -> Result<Vec<u8>> {
     ordered::render(&ordered, raw)
 }
 
-const HOOK_FIELDS: [&str; 12] = [
+const HOOK_FIELDS: [&str; 16] = [
     "hook_event_name",
     "session_id",
     "cwd",
@@ -1149,9 +1152,69 @@ const HOOK_FIELDS: [&str; 12] = [
     "model",
     "reason",
     "tool_name",
+    "permission_mode",
+    "effort",
+    "duration_ms",
+    "is_interrupt",
 ];
+/// The text Claude Code puts at the start of a prompt that it sends itself
+/// when background work reports back.
+const HARNESS_PROMPT: &str = "<task-notification>";
+const HARNESS_ORIGIN: &str = "prompt_origin";
+
+// Compares the start of a prompt and keeps none of it. A prompt of another
+// type has no start to compare and costs the event nothing.
+struct PromptStart(bool);
+impl<'de> serde::Deserialize<'de> for PromptStart {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct Start;
+        impl<'de> serde::de::Visitor<'de> for Start {
+            type Value = bool;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("prompt")
+            }
+            fn visit_str<E>(self, prompt: &str) -> std::result::Result<bool, E> {
+                Ok(prompt.starts_with(HARNESS_PROMPT))
+            }
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_unit<E>(self) -> std::result::Result<bool, E> {
+                Ok(false)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<bool, A::Error> {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(false)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<bool, A::Error> {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(false)
+            }
+        }
+        de.deserialize_any(Start).map(Self)
+    }
+}
+
 fn fields(raw: &[u8], vendor: Vendor) -> Result<Object> {
-    struct Known;
+    struct Known(Vendor);
     impl<'de> serde::de::Visitor<'de> for Known {
         type Value = Object;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
@@ -1169,6 +1232,10 @@ fn fields(raw: &[u8], vendor: Vendor) -> Result<Object> {
                 }
                 if HOOK_FIELDS.contains(&key.as_str()) {
                     out.insert(key, map.next_value::<Value>()?);
+                } else if key == "prompt" && self.0 == Vendor::Claude {
+                    if map.next_value::<PromptStart>()?.0 {
+                        out.insert(HARNESS_ORIGIN.into(), "harness".into());
+                    }
                 } else {
                     map.next_value::<serde::de::IgnoredAny>()?;
                 }
@@ -1180,7 +1247,7 @@ fn fields(raw: &[u8], vendor: Vendor) -> Result<Object> {
         return Err("input_too_large".into());
     }
     let mut de = serde_json::Deserializer::from_slice(raw);
-    let data = serde::Deserializer::deserialize_map(&mut de, Known)?;
+    let data = serde::Deserializer::deserialize_map(&mut de, Known(vendor))?;
     de.end()?;
     let event = text(&data, "hook_event_name")?;
     if !vendor.events().contains(&event) || !token(text(&data, "session_id")?) {
@@ -1344,21 +1411,121 @@ fn normalize(data: &Object, config: &Object, state: &Path) -> Result<(Object, Op
         "SubagentStart" | "SubagentStop" => out.get("agent_id").cloned(),
         _ => None,
     };
-    let id = if let Some(identity) = identity {
-        // Same documented correlation tuple as Python. Never hash private input.
-        let tuple = json!([
-            config["installation_id"],
-            session,
-            out.get("agent_id"),
-            event,
-            identity
-        ]);
-        Uuid::new_v5(&Uuid::NAMESPACE_OID, &serde_json::to_vec(&tuple)?)
-    } else {
-        Uuid::new_v4()
+    let id = match identity {
+        Some(identity) => correlated(config, session, out.get("agent_id"), event, &identity)?,
+        None => Uuid::new_v4(),
     };
     out.insert("observation_id".into(), id.to_string().into());
     Ok((out, gitdir))
+}
+// Same documented correlation tuple as Python. Never hash private input.
+fn correlated(
+    config: &Object,
+    session: &str,
+    agent: Option<&Value>,
+    event: &str,
+    identity: &Value,
+) -> Result<Uuid> {
+    let tuple = json!([config["installation_id"], session, agent, event, identity]);
+    Ok(Uuid::new_v5(
+        &Uuid::NAMESPACE_OID,
+        &serde_json::to_vec(&tuple)?,
+    ))
+}
+/// A row outside a repository holds the event, the time and the tool name.
+/// The person agreed to that and to no more, so no later fact rides on it.
+fn in_repository(row: &Object) -> bool {
+    row.contains_key("repository_ref")
+}
+const ATTENDED_ENV: &str = "CLAUDE_CODE_SESSION_ATTENDED";
+const ENTRYPOINT_ENV: &str = "CLAUDE_CODE_ENTRYPOINT";
+
+// The mode and the effort ride on the events that carry them. Claude Code
+// documents neither variable, so the server reads both as hints. Codex rows
+// wait for a capture of their own.
+fn session_mode(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
+    if row.get("runtime") != Some(&json!(Vendor::Claude.runtime()))
+        || !in_repository(row)
+        || !store.accepts(&SESSION_MODE)?
+    {
+        return Ok(());
+    }
+    let named = |value: Option<&Value>| value.filter(|v| v.as_str().is_some_and(token)).cloned();
+    if let Some(mode) = named(data.get("permission_mode")) {
+        row.insert("permission_mode".into(), mode);
+    }
+    if let Some(level) = named(data.get("effort").and_then(|effort| effort.get("level"))) {
+        row.insert("effort".into(), level);
+    }
+    match std::env::var(ATTENDED_ENV).as_deref() {
+        Ok("1") => row.insert("session_attended".into(), true.into()),
+        Ok("0") => row.insert("session_attended".into(), false.into()),
+        _ => None,
+    };
+    if let Some(entrypoint) = std::env::var(ENTRYPOINT_ENV).ok().filter(|e| token(e)) {
+        row.insert("entrypoint".into(), entrypoint.into());
+    }
+    Ok(())
+}
+// The harness's own count of a tool's run time, without the wait for permission.
+fn tool_timing(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
+    let event = text(row, "event")?;
+    if !["PostToolUse", "PostToolUseFailure"].contains(&event)
+        || !in_repository(row)
+        || !store.accepts(&TOOL_TIMING)?
+    {
+        return Ok(());
+    }
+    let failed = event == "PostToolUseFailure";
+    if let Some(ms) = data
+        .get("duration_ms")
+        .and_then(Value::as_u64)
+        .filter(|ms| *ms <= crate::MAX_DURATION_MS)
+    {
+        row.insert("duration_ms".into(), ms.into());
+    }
+    if let Some(interrupted) = data
+        .get("is_interrupt")
+        .and_then(Value::as_bool)
+        .filter(|_| failed)
+    {
+        row.insert("interrupted".into(), interrupted.into());
+    }
+    Ok(())
+}
+// A later prompt of a running turn has that turn's prompt ID, so its number
+// goes into its observation ID. Past the wire's limit it is a conflict, as before.
+fn prompt_facts(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
+    if text(row, "event")? != "UserPromptSubmit"
+        || !in_repository(row)
+        || !store.accepts(&PROMPT_FACTS)?
+    {
+        return Ok(());
+    }
+    if data.contains_key(HARNESS_ORIGIN) {
+        row.insert("prompt_origin".into(), "harness".into());
+    }
+    let Some(prompt) = row
+        .get("prompt_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(());
+    };
+    let session = text(row, "session_id")?.to_owned();
+    let seen = store.count_prompt(&session, &prompt, nanos_now()?)?;
+    if (2..=64).contains(&seen) {
+        let id = correlated(
+            &store.config,
+            &session,
+            row.get("agent_id"),
+            "UserPromptSubmit",
+            &json!([prompt, seen]),
+        )?;
+        row.insert("prompt_repeat".into(), seen.into());
+        row.insert("observation_id".into(), id.to_string().into());
+    }
+    Ok(())
 }
 // Only the bracketing Bash call's own checkout is read: a commit made between
 // tool calls or in another checkout is honestly absent, never inferred.
@@ -1390,6 +1557,25 @@ fn bracket(store: &Store, state: &Path, row: &mut Object, gitdir: &Path) -> Resu
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+// Read where a session or a turn starts or ends: a branch can change between them.
+fn checkout_state(store: &Store, row: &mut Object, gitdir: &Path) -> Result<()> {
+    let boundary =
+        ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"].contains(&text(row, "event")?);
+    if !boundary || !store.accepts(&CHECKOUT_STATE)? {
+        return Ok(());
+    }
+    let head = checkout::head(gitdir);
+    for (field, value) in [
+        ("branch", head.branch),
+        ("head_sha", head.commit),
+        ("checkout_key", reflog::checkout_key(gitdir)),
+    ] {
+        if let Some(value) = value {
+            row.insert(field.into(), value.into());
+        }
     }
     Ok(())
 }
@@ -1533,14 +1719,18 @@ fn capture(plan_path: &Path, p: &Object, state: &Path, data: &Object) -> Result<
     let Some((mut row, gitdir)) = normalized else {
         return store.self_test(session);
     };
-    if store.accepts_declared_run()?
+    if store.accepts(&DECLARED_RUN)?
         && let Some(run) = declared_run()
     {
         row.insert("declared_run_ref".into(), run.into());
     }
     if let Some(gitdir) = gitdir {
         bracket(&store, state, &mut row, &gitdir)?;
+        checkout_state(&store, &mut row, &gitdir)?;
     }
+    prompt_facts(&store, &mut row, data)?;
+    session_mode(&store, &mut row, data)?;
+    tool_timing(&store, &mut row, data)?;
     if ["UserPromptSubmit", "Stop", "SessionEnd", "Interrupt"].contains(&text(&row, "event")?) {
         store.release_brackets(text(&row, "session_id")?, nanos_now()?)?;
     }

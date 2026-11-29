@@ -198,6 +198,25 @@ pub fn repository_ref(s: &str) -> bool {
 pub(crate) fn is_uuid(s: &str) -> bool {
     uuid(s)
 }
+fn hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+pub(crate) fn is_sha(s: &str) -> bool {
+    hex(s, 40)
+}
+// The server's rule for a short branch name: a token git itself would accept.
+// The server reads a name that starts with `refs/` as a full ref, so a branch
+// that git stores as `refs/heads/refs/x` has no short name the wire can carry.
+pub(crate) fn branch_name(s: &str) -> bool {
+    token(s)
+        && !s.contains("..")
+        && !s.starts_with(['-', '/'])
+        && !s.starts_with("refs/")
+        && !s.ends_with('/')
+        && !s.ends_with(".lock")
+}
 pub(crate) fn declared_run_ref(s: &str) -> bool {
     s.strip_prefix("urn:devdiary:run:").is_some_and(uuid)
 }
@@ -228,7 +247,7 @@ const V1_FIELDS: [&str; 17] = [
     "source",
     "reason",
 ];
-const V2_FIELDS: [&str; 9] = [
+const V2_FIELDS: [&str; 20] = [
     "repository_ref",
     "declared_run_ref",
     "orchestrator",
@@ -238,7 +257,29 @@ const V2_FIELDS: [&str; 9] = [
     "commits",
     "overlap_count",
     "commit_gap",
+    "branch",
+    "head_sha",
+    "checkout_key",
+    "prompt_origin",
+    "prompt_repeat",
+    "permission_mode",
+    "effort",
+    "session_attended",
+    "entrypoint",
+    "duration_ms",
+    "interrupted",
 ];
+// Every other wire value is a token.
+const NOT_TOKENS: [&str; 7] = [
+    "schema_version",
+    "commits",
+    "overlap_count",
+    "prompt_repeat",
+    "session_attended",
+    "duration_ms",
+    "interrupted",
+];
+pub(crate) const MAX_DURATION_MS: u64 = 86_400_000;
 const ORCHESTRATOR_REFS: [&str; 3] = [
     "orchestrator_agent_ref",
     "orchestrator_run_ref",
@@ -322,8 +363,12 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         out.insert("repository_ref".into(), config["repository_ref"].clone());
     }
     if version == 2 {
+        in_repository(&out)?;
         orchestrated(&out)?;
         captured(&out)?;
+        checked_out(&out)?;
+        prompted(&out)?;
+        timed(&out)?;
         if out
             .get("declared_run_ref")
             .is_some_and(|v| !v.as_str().is_some_and(declared_run_ref))
@@ -332,9 +377,7 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         }
     }
     for (k, v) in &out {
-        if !["schema_version", "commits", "overlap_count"].contains(&k.as_str())
-            && !v.as_str().is_some_and(token)
-        {
+        if !NOT_TOKENS.contains(&k.as_str()) && !v.as_str().is_some_and(token) {
             return Err("invalid_metadata".into());
         }
     }
@@ -392,13 +435,7 @@ fn captured(out: &Object) -> Result<()> {
     if let Some(commits) = out.get("commits") {
         let valid = commits.as_array().is_some_and(|shas| {
             (1..=20).contains(&shas.len())
-                && shas.iter().all(|sha| {
-                    sha.as_str().is_some_and(|s| {
-                        s.len() == 40
-                            && s.bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                    })
-                })
+                && shas.iter().all(|sha| sha.as_str().is_some_and(is_sha))
         });
         if !valid || out.contains_key("commit_gap") {
             return Err("invalid_commits".into());
@@ -412,6 +449,86 @@ fn captured(out: &Object) -> Result<()> {
             .is_some_and(|g| !matches!(g.as_str(), Some("reflog_rewritten" | "reflog_overflow")))
     {
         return Err("invalid_commits".into());
+    }
+    Ok(())
+}
+
+// A hint about the whole session rides on any row. A tool's own time rides
+// only on the row that closes its call.
+fn timed(out: &Object) -> Result<()> {
+    let event = out.get("event").and_then(Value::as_str);
+    let closes = matches!(event, Some("PostToolUse" | "PostToolUseFailure"));
+    let duration = out.get("duration_ms");
+    let interrupted = out.get("interrupted");
+    if out.get("session_attended").is_some_and(|v| !v.is_boolean())
+        || duration
+            .is_some_and(|ms| !closes || !ms.as_u64().is_some_and(|ms| ms <= MAX_DURATION_MS))
+        || interrupted.is_some_and(|v| event != Some("PostToolUseFailure") || !v.is_boolean())
+    {
+        return Err("invalid_session_facts".into());
+    }
+    Ok(())
+}
+
+// A row outside a repository holds the event, the time and the tool name: that
+// is what the person agreed to. None of these facts rides on it.
+const REPOSITORY_FACTS: [&str; 8] = [
+    "prompt_origin",
+    "prompt_repeat",
+    "permission_mode",
+    "effort",
+    "session_attended",
+    "entrypoint",
+    "duration_ms",
+    "interrupted",
+];
+fn in_repository(out: &Object) -> Result<()> {
+    if !out.contains_key("repository_ref")
+        && REPOSITORY_FACTS.iter().any(|fact| out.contains_key(*fact))
+    {
+        return Err("invalid_repository_facts".into());
+    }
+    Ok(())
+}
+
+// Only a prompt has an origin, and only a later prompt of one turn is a repeat.
+fn prompted(out: &Object) -> Result<()> {
+    let origin = out.get("prompt_origin");
+    let repeat = out.get("prompt_repeat");
+    if origin.is_none() && repeat.is_none() {
+        return Ok(());
+    }
+    if out.get("event") != Some(&json!("UserPromptSubmit"))
+        || origin.is_some_and(|origin| origin != "harness")
+        || repeat.is_some_and(|n| !n.as_u64().is_some_and(|n| (2..=64).contains(&n)))
+    {
+        return Err("invalid_prompt_facts".into());
+    }
+    Ok(())
+}
+
+// A checkout's state is claimable only where a session or a turn starts or
+// ends, inside a known repository.
+fn checked_out(out: &Object) -> Result<()> {
+    type Rule = fn(&str) -> bool;
+    let rules: [(&str, Rule); 3] = [
+        ("branch", branch_name),
+        ("head_sha", is_sha),
+        ("checkout_key", |s| hex(s, 64)),
+    ];
+    if !rules.iter().any(|(field, _)| out.contains_key(*field)) {
+        return Ok(());
+    }
+    let boundary = matches!(
+        out.get("event").and_then(Value::as_str),
+        Some("SessionStart" | "UserPromptSubmit" | "Stop" | "SessionEnd")
+    );
+    let valid = rules.iter().all(|(field, rule)| {
+        out.get(*field)
+            .is_none_or(|value| value.as_str().is_some_and(rule))
+    });
+    if !boundary || !out.contains_key("repository_ref") || !valid {
+        return Err("invalid_checkout_state".into());
     }
     Ok(())
 }
