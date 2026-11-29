@@ -73,6 +73,11 @@ pub(crate) const OUTCOMES: Gate = Gate {
     fields: &["command_kinds", "outcome_urls"],
     refusal: "outcomes_not_accepted",
 };
+pub(crate) const TOKEN_USAGE: Gate = Gate {
+    key: "accepts_token_usage",
+    fields: &["token_usage", "model_request_count"],
+    refusal: "token_usage_not_accepted",
+};
 /// The scope key whose answer is a list: the server learns events one at a
 /// time. The hook sends each of these events only after the list names it.
 const EVENTS_KEY: &str = "accepts_events";
@@ -84,7 +89,7 @@ pub(crate) const GATED_EVENTS: [&str; 5] = [
     "UserPromptExpansion",
 ];
 const MAX_EVENT_NAMES: usize = 64;
-const GATES: [&Gate; 8] = [
+const GATES: [&Gate; 9] = [
     &DECLARED_RUN,
     &CHECKOUT_STATE,
     &PROMPT_FACTS,
@@ -93,6 +98,7 @@ const GATES: [&Gate; 8] = [
     &PUSHES,
     &PATHS,
     &OUTCOMES,
+    &TOKEN_USAGE,
 ];
 // Delivered IDs are kept so a late duplicate hook firing is still deduplicated
 // instead of being resent as a conflicting observation.
@@ -112,6 +118,8 @@ const SCOPE_FAILURE_TABLE: &str = "CREATE TABLE IF NOT EXISTS scope_refresh_fail
 const GATES_TABLE: &str =
     "CREATE TABLE IF NOT EXISTS accepted_keys (key TEXT PRIMARY KEY) WITHOUT ROWID;";
 const PROMPTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS prompt_counts (session_id TEXT NOT NULL, prompt_id TEXT NOT NULL, count INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(session_id, prompt_id)) WITHOUT ROWID;";
+// The main thread of a session has no agent: its `agent_id` is empty.
+const TOKENS_TABLE: &str = "CREATE TABLE IF NOT EXISTS token_sums (session_id TEXT NOT NULL, agent_id TEXT NOT NULL, turn_id TEXT NOT NULL, input INTEGER NOT NULL, cached_input INTEGER NOT NULL, cache_write_input INTEGER NOT NULL, output INTEGER NOT NULL, reasoning_output INTEGER NOT NULL, total INTEGER NOT NULL, requests INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY(session_id, agent_id, turn_id)) WITHOUT ROWID;";
 // Releases up to 0.6.1 kept the one answer they knew in a table of its own.
 const GATES_FROM_0_6: &str = "INSERT OR IGNORE INTO accepted_keys SELECT 'accepts_declared_run_ref' FROM declared_run_accepted;
     DROP TABLE declared_run_accepted;";
@@ -309,6 +317,15 @@ pub struct Store {
     pub db: Connection,
     pub config: Object,
 }
+/// One turn of a session's main thread, or of one of its subagents. Local
+/// only: the key of the turn's token sum.
+pub struct Turn<'a> {
+    pub session_id: &'a str,
+    pub agent_id: Option<&'a str>,
+    pub turn_id: &'a str,
+}
+/// The six counts of `token_usage`, in the order of `TOKEN_COUNTS`.
+pub type Tokens = [u64; crate::TOKEN_COUNTS.len()];
 /// One Bash tool call in one checkout. Local only: never spooled or sent.
 pub struct Bracket<'a> {
     pub session_id: &'a str,
@@ -356,6 +373,7 @@ impl Store {
         tx.execute_batch(SCOPE_FAILURE_TABLE)?;
         tx.execute_batch(GATES_TABLE)?;
         tx.execute_batch(PROMPTS_TABLE)?;
+        tx.execute_batch(TOKENS_TABLE)?;
         let earlier = tx
             .query_row(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='declared_run_accepted'",
@@ -599,6 +617,74 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(count as u64)
+    }
+    /// Adds one model request to the sum of its turn. The hook holds the sum
+    /// until the turn ends: the harness reports each request, and the wire
+    /// takes one total. Past the wire's limit of requests the sum stays as it
+    /// is, and the count says that it is not whole.
+    pub fn add_tokens(&self, turn: &Turn, used: Tokens, at: i64) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM token_sums WHERE at<?", [at - MARK_TTL_NANOS])?;
+        let used = used.map(|n| n.min(crate::MAX_TOKENS) as i64);
+        tx.execute(
+            "INSERT INTO token_sums(session_id,agent_id,turn_id,input,cached_input,cache_write_input,output,reasoning_output,total,requests,at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10)
+             ON CONFLICT(session_id,agent_id,turn_id) DO UPDATE SET
+               input=input+iif(requests<?11,excluded.input,0),
+               cached_input=cached_input+iif(requests<?11,excluded.cached_input,0),
+               cache_write_input=cache_write_input+iif(requests<?11,excluded.cache_write_input,0),
+               output=output+iif(requests<?11,excluded.output,0),
+               reasoning_output=reasoning_output+iif(requests<?11,excluded.reasoning_output,0),
+               total=total+iif(requests<?11,excluded.total,0),
+               requests=min(requests+1,?11+1), at=excluded.at",
+            params![
+                turn.session_id,
+                turn.agent_id.unwrap_or_default(),
+                turn.turn_id,
+                used[0],
+                used[1],
+                used[2],
+                used[3],
+                used[4],
+                used[5],
+                at,
+                crate::MAX_MODEL_REQUESTS as i64,
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM token_sums WHERE (session_id,agent_id,turn_id) IN (SELECT session_id,agent_id,turn_id FROM token_sums ORDER BY at DESC LIMIT -1 OFFSET ?)",
+            [MAX_MARKS],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    /// The sum of a turn and the number of its requests. The sum is taken:
+    /// the turn has ended, and a second end of it has nothing to add.
+    pub fn take_tokens(&self, turn: &Turn) -> Result<Option<(Tokens, u64)>> {
+        let key = params![
+            turn.session_id,
+            turn.agent_id.unwrap_or_default(),
+            turn.turn_id
+        ];
+        let tx = self.db.unchecked_transaction()?;
+        let sum = tx
+            .query_row(
+                "SELECT input,cached_input,cache_write_input,output,reasoning_output,total,requests FROM token_sums WHERE session_id=? AND agent_id=? AND turn_id=?",
+                key,
+                |r| {
+                    let mut used = Tokens::default();
+                    for (at, count) in used.iter_mut().enumerate() {
+                        *count = r.get::<_, i64>(at)? as u64;
+                    }
+                    Ok((used, r.get::<_, i64>(used.len())? as u64))
+                },
+            )
+            .optional()?;
+        tx.execute(
+            "DELETE FROM token_sums WHERE session_id=? AND agent_id=? AND turn_id=?",
+            key,
+        )?;
+        tx.commit()?;
+        Ok(sum)
     }
     /// An unclosed call may still be waiting for permission, so it counts as
     /// overlap until its session's turn ends; a Post after that links nothing.
@@ -1258,6 +1344,89 @@ mod tests {
         let newest = format!("p{}", MAX_MARKS + 4);
         assert_eq!(store.count_prompt("s1", &newest, MAX_MARKS + 5).unwrap(), 2);
         assert_eq!(store.count_prompt("s1", "p0", MAX_MARKS + 6).unwrap(), 1);
+    }
+
+    #[test]
+    fn the_tokens_of_a_turn_are_summed_by_thread_and_taken_once() {
+        let (_dir, store) = store();
+        let main = Turn {
+            session_id: "s1",
+            agent_id: None,
+            turn_id: "t1",
+        };
+        let child = Turn {
+            agent_id: Some("a1"),
+            ..main
+        };
+        store.add_tokens(&main, [10, 4, 0, 2, 1, 12], 1).unwrap();
+        store.add_tokens(&main, [20, 0, 3, 5, 0, 25], 2).unwrap();
+        store.add_tokens(&child, [7, 0, 0, 1, 0, 8], 3).unwrap();
+        assert_eq!(
+            store.take_tokens(&main).unwrap(),
+            Some(([30, 4, 3, 7, 1, 37], 2))
+        );
+        assert_eq!(store.take_tokens(&main).unwrap(), None);
+        assert_eq!(
+            store.take_tokens(&child).unwrap(),
+            Some(([7, 0, 0, 1, 0, 8], 1))
+        );
+        let other = Turn {
+            turn_id: "t2",
+            ..main
+        };
+        assert_eq!(store.take_tokens(&other).unwrap(), None);
+    }
+
+    #[test]
+    fn token_sums_are_capped_and_an_old_one_is_forgotten() {
+        let (_dir, store) = store();
+        fn turn(turn_id: &str) -> Turn<'_> {
+            Turn {
+                session_id: "s1",
+                agent_id: None,
+                turn_id,
+            }
+        }
+        let kept = |store: &Store| -> i64 {
+            store
+                .db
+                .query_row("SELECT count(*) FROM token_sums", [], |r| r.get(0))
+                .unwrap()
+        };
+        for n in 0..MAX_MARKS + 5 {
+            let name = format!("t{n}");
+            store.add_tokens(&turn(&name), [1; 6], n).unwrap();
+        }
+        assert_eq!(kept(&store), MAX_MARKS);
+        assert_eq!(store.take_tokens(&turn("t0")).unwrap(), None);
+        store
+            .add_tokens(&turn("late"), [1; 6], MARK_TTL_NANOS * 2)
+            .unwrap();
+        assert_eq!(kept(&store), 1);
+    }
+
+    #[test]
+    fn a_token_sum_stops_at_the_wire_s_limit_of_requests_and_says_so() {
+        let (_dir, store) = store();
+        let turn = Turn {
+            session_id: "s1",
+            agent_id: None,
+            turn_id: "t1",
+        };
+        store.add_tokens(&turn, [1; 6], 1).unwrap();
+        store
+            .db
+            .execute(
+                "UPDATE token_sums SET requests=?",
+                [crate::MAX_MODEL_REQUESTS as i64 - 1],
+            )
+            .unwrap();
+        for at in 2..5 {
+            store.add_tokens(&turn, [u64::MAX; 6], at).unwrap();
+        }
+        let (used, requests) = store.take_tokens(&turn).unwrap().unwrap();
+        assert_eq!(used, [1 + crate::MAX_TOKENS; 6]);
+        assert_eq!(requests, crate::MAX_MODEL_REQUESTS + 1);
     }
 
     #[test]

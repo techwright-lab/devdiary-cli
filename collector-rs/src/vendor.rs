@@ -59,6 +59,7 @@ impl Vendor {
                 "SubagentStop",
                 "SessionEnd",
                 "Interrupt",
+                "PostModelRequest",
             ],
         }
     }
@@ -74,7 +75,7 @@ impl Vendor {
                 "Notification",
                 "UserPromptExpansion",
             ],
-            Self::Codex => &[],
+            Self::Codex => &["PostModelRequest"],
         }
     }
     /// How many events each release of the hook registered, oldest first. A
@@ -83,7 +84,7 @@ impl Vendor {
     pub fn registered(self) -> &'static [usize] {
         match self {
             Self::Claude => &[9, 10, 13, 15],
-            Self::Codex => &[10],
+            Self::Codex => &[10, 11],
         }
     }
     pub fn service(self) -> &'static str {

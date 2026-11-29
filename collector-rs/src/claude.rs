@@ -15,7 +15,8 @@ use crate::{
     reflog::{self, Appended},
     store::{
         Bracket, CHECKOUT_STATE, DECLARED_RUN, FINGERPRINT, OUTCOMES, PATHS, PROMPT_FACTS, PUSHES,
-        SESSION_MODE, SETTINGS_LOCK, Store, TOOL_TIMING, create_private, owner_writable, private,
+        SESSION_MODE, SETTINGS_LOCK, Store, TOKEN_USAGE, TOOL_TIMING, Tokens, Turn, create_private,
+        owner_writable, private,
     },
     text, token,
     vendor::Vendor,
@@ -1139,7 +1140,7 @@ fn without(p: &Object, raw: &[u8]) -> Result<Vec<u8>> {
     ordered::render(&ordered, raw)
 }
 
-const HOOK_FIELDS: [&str; 23] = [
+const HOOK_FIELDS: [&str; 24] = [
     "hook_event_name",
     "session_id",
     "cwd",
@@ -1163,6 +1164,7 @@ const HOOK_FIELDS: [&str; 23] = [
     "expansion_type",
     "command_name",
     "command_source",
+    "token_usage",
 ];
 /// The text Claude Code puts at the start of a prompt that it sends itself
 /// when background work reports back.
@@ -1800,6 +1802,79 @@ fn outcomes(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
     }
     Ok(())
 }
+/// The Codex event for one request to the model. It is never a row.
+const MODEL_REQUEST: &str = "PostModelRequest";
+/// The counts of a model request as Codex names them, in the order of
+/// `crate::TOKEN_COUNTS`.
+const REQUEST_COUNTS: [&str; crate::TOKEN_COUNTS.len()] = [
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+    "total_tokens",
+];
+
+fn turn(row: &Object) -> Option<Turn<'_>> {
+    let named = |key| row.get(key).and_then(Value::as_str);
+    Some(Turn {
+        session_id: named("session_id")?,
+        agent_id: named("agent_id"),
+        turn_id: named("turn_id")?,
+    })
+}
+// Codex reports the tokens of each model request, and the wire takes one sum
+// for a turn. The hook adds on this machine from the first request, also
+// before the server accepts the sum: a sum that starts in the middle of a
+// turn is a wrong number. A request that was cancelled has no counts.
+fn count_tokens(store: &Store, row: &Object, data: &Object) -> Result<()> {
+    let usage = data.get("token_usage").and_then(Value::as_object);
+    let (Some(usage), Some(turn), 2) = (usage, turn(row), crate::wire_version(&store.config))
+    else {
+        return Ok(());
+    };
+    let mut used = Tokens::default();
+    for (count, name) in used.iter_mut().zip(REQUEST_COUNTS) {
+        *count = match usage.get(name) {
+            None => 0,
+            Some(n) => match n.as_u64().filter(|n| *n <= crate::MAX_TOKENS) {
+                Some(n) => n,
+                None => return Ok(()),
+            },
+        };
+    }
+    store.add_tokens(&turn, used, nanos_now()?)
+}
+// The row that ends a turn takes the turn's sum, the main thread's `Stop` its
+// own and a subagent's `SubagentStop` its own. A sum past the wire's limits
+// is left out: a part of it is a wrong number.
+fn token_usage(store: &Store, row: &mut Object) -> Result<()> {
+    if row.get("runtime") != Some(&json!(Vendor::Codex.runtime()))
+        || !["Stop", "SubagentStop"].contains(&text(row, "event")?)
+    {
+        return Ok(());
+    }
+    let Some(turn) = turn(row) else {
+        return Ok(());
+    };
+    let Some((used, requests)) = store.take_tokens(&turn)? else {
+        return Ok(());
+    };
+    if !store.accepts(&TOKEN_USAGE)?
+        || requests > crate::MAX_MODEL_REQUESTS
+        || used.iter().any(|n| *n > crate::MAX_TOKENS)
+    {
+        return Ok(());
+    }
+    let usage: Object = crate::TOKEN_COUNTS
+        .iter()
+        .zip(used)
+        .map(|(name, n)| ((*name).to_owned(), n.into()))
+        .collect();
+    row.insert("token_usage".into(), usage.into());
+    row.insert("model_request_count".into(), requests.into());
+    Ok(())
+}
 // Only a push of the checkout's own branch is read, to the remote that names
 // the repository. Another checkout cannot have this branch, so its push during
 // the call goes elsewhere. A saved upstream can be a shared branch, such as
@@ -1957,7 +2032,13 @@ pub fn hook_for(plan_path: &Path, raw: Result<Vec<u8>>, selected: Vendor) -> Res
     if let Err(error) = &outcome {
         // `fields` accepted only an event this harness names.
         let event = data.get("hook_event_name").and_then(Value::as_str);
-        drops::note(state, drop_reason(error.as_ref()), event);
+        let reason = drop_reason(error.as_ref());
+        // A model request is never a row, so one outside the recording scope
+        // is no lost row: the rows of its session are counted.
+        let unscoped = ["outside_scope", "unknown_repository"].contains(&reason);
+        if !(unscoped && event == Some(MODEL_REQUEST)) {
+            drops::note(state, reason, event);
+        }
     }
     outcome
 }
@@ -2000,6 +2081,9 @@ fn capture(plan_path: &Path, p: &Object, state: &Path, data: &Object) -> Result<
     if !store.accepts_event(text(&row, "event")?)? {
         return release(&store, &row);
     }
+    if text(&row, "event")? == MODEL_REQUEST {
+        return count_tokens(&store, &row, data);
+    }
     if store.accepts(&DECLARED_RUN)?
         && let Some(run) = declared_run()
     {
@@ -2014,6 +2098,7 @@ fn capture(plan_path: &Path, p: &Object, state: &Path, data: &Object) -> Result<
     session_mode(&store, &mut row, data)?;
     tool_timing(&store, &mut row, data)?;
     outcomes(&store, &mut row, data)?;
+    token_usage(&store, &mut row)?;
     release(&store, &row)?;
     // A racing duplicate has the same UUID but a new observation timestamp.
     // The store's conflict refusal keeps the first observation unrewritten.

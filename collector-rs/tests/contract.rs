@@ -939,6 +939,121 @@ fn only_v2_rows_carry_a_kind_or_a_url() {
     assert_eq!(wire.get("outcome_urls"), None);
 }
 
+fn counting(event: &str, change: serde_json::Value) -> serde_json::Value {
+    let mut row = on_event(event, change);
+    let fields = row.as_object_mut().unwrap();
+    fields.remove("tool_name");
+    fields.remove("tool_use_id");
+    row["runtime"] = "codex".into();
+    row["turn_id"] = "turn-1".into();
+    row
+}
+fn codex() -> devdiary::Object {
+    let mut config = installation();
+    config.insert("runtime".into(), "codex".into());
+    config
+}
+fn usage() -> serde_json::Value {
+    serde_json::json!({
+        "input": 78803, "cached_input": 41856, "cache_write_input": 0,
+        "output": 310, "reasoning_output": 64, "total": 79113,
+    })
+}
+
+#[test]
+fn v2_the_end_of_a_codex_turn_names_its_tokens_and_its_requests() {
+    let config = codex();
+    for event in ["Stop", "SubagentStop"] {
+        let row = counting(
+            event,
+            serde_json::json!({"token_usage": usage(), "model_request_count": 3}),
+        );
+        let wire = frozen(&config, &row).unwrap();
+        assert_eq!(wire["token_usage"], usage(), "{event}");
+        assert_eq!(wire["model_request_count"], 3, "{event}");
+    }
+    let mut most = usage();
+    most["total"] = 1_000_000_000_000u64.into();
+    let row = counting(
+        "Stop",
+        serde_json::json!({"token_usage": most, "model_request_count": 100_000}),
+    );
+    assert!(frozen(&config, &row).is_some());
+}
+
+#[test]
+fn v2_refuses_tokens_that_do_not_fit_their_rule_or_their_row() {
+    let config = codex();
+    let with = |key: &str, value: serde_json::Value| {
+        let mut changed = usage();
+        changed[key] = value;
+        changed
+    };
+    let mut short = usage();
+    short.as_object_mut().unwrap().remove("reasoning_output");
+    for (event, usage, requests) in [
+        ("Stop", usage(), serde_json::json!(0)),
+        ("Stop", usage(), serde_json::json!(100_001)),
+        ("Stop", usage(), serde_json::json!(1.5)),
+        ("Stop", usage(), serde_json::json!("3")),
+        ("Stop", usage(), serde_json::Value::Null),
+        ("Stop", serde_json::Value::Null, serde_json::json!(3)),
+        (
+            "Stop",
+            serde_json::json!([1, 2, 3, 4, 5, 6]),
+            serde_json::json!(3),
+        ),
+        ("Stop", short, serde_json::json!(3)),
+        ("Stop", with("input_tokens", 5.into()), serde_json::json!(3)),
+        ("Stop", with("input", (-1).into()), serde_json::json!(3)),
+        (
+            "Stop",
+            with("input", serde_json::json!(1.5)),
+            serde_json::json!(3),
+        ),
+        (
+            "Stop",
+            with("input", serde_json::json!(true)),
+            serde_json::json!(3),
+        ),
+        (
+            "Stop",
+            with("total", 1_000_000_000_001u64.into()),
+            serde_json::json!(3),
+        ),
+        ("UserPromptSubmit", usage(), serde_json::json!(3)),
+        ("SessionEnd", usage(), serde_json::json!(3)),
+    ] {
+        let mut row = counting(event, serde_json::json!({}));
+        row["token_usage"] = usage.clone();
+        row["model_request_count"] = requests.clone();
+        assert!(
+            frozen(&config, &row).is_none(),
+            "{event} {usage} {requests}"
+        );
+    }
+    let mut claude = counting(
+        "Stop",
+        serde_json::json!({"token_usage": usage(), "model_request_count": 3}),
+    );
+    claude["runtime"] = "claude-code".into();
+    assert!(frozen(&installation(), &claude).is_none(), "claude-code");
+}
+
+#[test]
+fn only_v2_rows_carry_tokens() {
+    let mut config = codex();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    let mut row = counting(
+        "Stop",
+        serde_json::json!({"token_usage": usage(), "model_request_count": 3}),
+    );
+    row["schema_version"] = 1.into();
+    let wire = frozen(&config, &row).unwrap();
+    assert_eq!(wire.get("token_usage"), None);
+    assert_eq!(wire.get("model_request_count"), None);
+}
+
 #[test]
 fn only_v2_rows_carry_pushes() {
     let mut config = installation();

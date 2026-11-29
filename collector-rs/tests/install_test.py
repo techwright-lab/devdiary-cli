@@ -203,6 +203,8 @@ class InstallTest(unittest.TestCase):
         self.received_tokens = []
         self.observation_status = 201
         self.orchestrators = None
+        # Optional scope reply keys, each sent only to a request that names it.
+        self.accepted = {}
         self.scope_status = 200
         self.contract = pairing_server.Contract()
         contract = self.contract
@@ -231,6 +233,9 @@ class InstallTest(unittest.TestCase):
                 }
                 if owner.orchestrators is not None:
                     reply["orchestrators"] = owner.orchestrators
+                named = self.headers.get("DevDiary-Scope-Keys", "").split(",")
+                named = [key.strip() for key in named]
+                reply.update({k: v for k, v in owner.accepted.items() if k in named})
                 self.reply(200, reply)
 
             def do_POST(self):

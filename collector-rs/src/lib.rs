@@ -269,7 +269,7 @@ const V1_FIELDS: [&str; 17] = [
     "source",
     "reason",
 ];
-const V2_FIELDS: [&str; 31] = [
+const V2_FIELDS: [&str; 33] = [
     "repository_ref",
     "declared_run_ref",
     "orchestrator",
@@ -301,9 +301,11 @@ const V2_FIELDS: [&str; 31] = [
     "command_source",
     "command_kinds",
     "outcome_urls",
+    "token_usage",
+    "model_request_count",
 ];
 // Every other wire value is a token.
-const NOT_TOKENS: [&str; 11] = [
+const NOT_TOKENS: [&str; 13] = [
     "schema_version",
     "commits",
     "overlap_count",
@@ -315,8 +317,21 @@ const NOT_TOKENS: [&str; 11] = [
     "paths",
     "command_kinds",
     "outcome_urls",
+    "token_usage",
+    "model_request_count",
 ];
 pub(crate) const MAX_DURATION_MS: u64 = 86_400_000;
+/// The counts of `token_usage`, in the order the outbox keeps them.
+pub(crate) const TOKEN_COUNTS: [&str; 6] = [
+    "input",
+    "cached_input",
+    "cache_write_input",
+    "output",
+    "reasoning_output",
+    "total",
+];
+pub(crate) const MAX_TOKENS: u64 = 1_000_000_000_000;
+pub(crate) const MAX_MODEL_REQUESTS: u64 = 100_000;
 const ORCHESTRATOR_REFS: [&str; 3] = [
     "orchestrator_agent_ref",
     "orchestrator_run_ref",
@@ -410,6 +425,7 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         ended_or_switched(&out)?;
         touched(&out)?;
         acted(&out)?;
+        counted(&out)?;
         if out
             .get("declared_run_ref")
             .is_some_and(|v| !v.as_str().is_some_and(declared_run_ref))
@@ -563,6 +579,36 @@ fn acted(out: &Object) -> Result<()> {
     });
     if !closes || !named || !linked {
         return Err("invalid_outcomes".into());
+    }
+    Ok(())
+}
+
+// The tokens of a turn are claimable only from the row that ends the turn of
+// a Codex session or of one of its subagents, with the number of model
+// requests that the counts are the sum of.
+fn counted(out: &Object) -> Result<()> {
+    let (usage, requests) = (out.get("token_usage"), out.get("model_request_count"));
+    if usage.is_none() && requests.is_none() {
+        return Ok(());
+    }
+    let ends = matches!(
+        out.get("event").and_then(Value::as_str),
+        Some("Stop" | "SubagentStop")
+    ) && out.get("runtime") == Some(&json!("codex"));
+    let summed = usage.and_then(Value::as_object).is_some_and(|usage| {
+        usage.len() == TOKEN_COUNTS.len()
+            && TOKEN_COUNTS.iter().all(|count| {
+                usage
+                    .get(*count)
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n <= MAX_TOKENS)
+            })
+    });
+    let requested = requests
+        .and_then(Value::as_u64)
+        .is_some_and(|n| (1..=MAX_MODEL_REQUESTS).contains(&n));
+    if !ends || !summed || !requested {
+        return Err("invalid_token_usage".into());
     }
     Ok(())
 }

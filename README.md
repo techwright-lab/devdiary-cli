@@ -570,7 +570,7 @@ session and show one run once.
 The scope request lists the optional reply keys this collector understands:
 
 ```text
-DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes, accepts_paths, accepts_outcomes, accepts_events
+DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes, accepts_paths, accepts_outcomes, accepts_token_usage, accepts_events
 ```
 
 The server must send an optional key only to a request that names it in that header.
@@ -912,6 +912,60 @@ is saved and withdrawn like the answer for `declared_run_ref`.
 The shape of the `Bash` input and output comes from real hook input of Claude Code
 2.1.332 and codex-cli 0.172.0. No real session ran `gh` during development: the output
 texts in the tests are written by hand.
+
+### Tokens of a Codex turn
+
+Codex reports the tokens of each request to the model in the hook event
+`PostModelRequest`. `setup` and `upgrade` register this event for Codex, so a new Codex
+registration has 11 hook entries. A registration of an older release has 10 and keeps
+working until `upgrade`. Claude Code has no such event, and its rows carry no tokens.
+
+With a `true` answer to `accepts_token_usage` in the scope reply, the row that ends a
+Codex turn carries two optional v2 fields:
+
+```json
+{"token_usage": {"input": 78803, "cached_input": 41856, "cache_write_input": 0,
+                 "output": 310, "reasoning_output": 64, "total": 79113},
+ "model_request_count": 3}
+```
+
+- A `PostModelRequest` is never a row. The hook adds its six counts to the sum of its
+  turn in the table `token_sums` of the outbox database, by session, subagent and
+  `turn_id`. The table holds numbers only.
+- A request of a session outside the recording scope is not added, and `doctor` does not
+  count it as a drop: the rows of that session are counted.
+- `Stop` takes the sum of the main thread's requests in that turn. `SubagentStop` takes
+  the sum of that subagent's requests. The two do not overlap: the server adds them.
+- A request to make the context smaller is a request of its turn, and it is in the
+  sum.
+- `model_request_count` is the number of requests in the sum. A request that was
+  cancelled has no counts and is not in it. Each try of a request that Codex sends
+  again is one request.
+- The hook adds from the first request, also before the server accepts the fields. A
+  sum that starts in the middle of a turn is a wrong number. The hook sends the sum only
+  after the answer is `true`, and it removes the sum when the turn ends.
+- A turn that ends without `Stop`, for example after an interrupt, sends no tokens. Its
+  sum leaves the table after six hours. The table keeps the newest 256 sums.
+- A turn that goes on after its `Stop`, because another hook continued it, has the
+  counts up to the first `Stop` only. The second `Stop` has the ID of the first and is
+  dropped as `observation_conflict`.
+- A count is from 0 to 10^12 and `model_request_count` from 1 to 100,000. The hook leaves
+  a request with another value out of the sum, and it leaves both fields out for a sum
+  past one of these limits. The row stays.
+- The Codex names are `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`,
+  `output_tokens`, `reasoning_output_tokens` and `total_tokens`. The wire names have no
+  `_tokens`.
+
+The answer is saved and withdrawn like the answer for `declared_run_ref`.
+
+The field names come from real hook input of codex-cli 0.172.0, where the
+`input_tokens` of the three requests of one turn added to the `input_tokens` that
+`codex exec --json` reported for the turn. No real session with a subagent was run: the
+`agent_id` of a subagent's request comes from the Codex source.
+
+A Codex that does not know `PostModelRequest` skips its entry: the Codex source reads
+the events of `hooks.json` by name and ignores a name that it does not know. This was
+not checked on an older Codex.
 
 No harness can reach the real `~/.claude` or `~/.codex`. Every test module that
 starts a process calls `isolation.guard()` from `setUpModule`: the caller's `HOME`,
