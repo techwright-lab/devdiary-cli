@@ -473,6 +473,42 @@ login says to revoke the connection DevDiary may hold for it.
 `setup` for a harness with a saved connection says which workspace it is
 connected to and names `devdiary login` for another account.
 
+### What the collector sends
+
+The hooks record what Claude Code and Codex sessions do in your tracked repositories.
+The collector sends what a session does, not what you write.
+
+Each row holds the event, its time, the harness, and the IDs of the session, the turn,
+the tool call and the subagent. A row can also hold the tool's name, the model, why a
+session started or ended, the repository, and the commits that a `Bash` call made.
+
+The server turns on each of these with a scope key. Until then the hook does not send
+it. The section tells what the hook reads to make it.
+
+| What | Fields | Section |
+| --- | --- | --- |
+| The branch and the commit of the checkout | `branch`, `head_sha`, `checkout_key` | Branch and commit of the checkout |
+| The pushes of the checkout's branch | `pushes` | Pushes of the checkout's branch |
+| The paths of the files a tool call names, from the top of the repository | `paths` | Files that a tool call names |
+| Links to pull requests, issues, comments and reviews that a command made or changed, and the kind of the command | `outcome_urls`, `command_kinds` | What a command did on GitHub |
+| The mode of the session and a tool's run time | `permission_mode`, `effort`, `session_attended`, `entrypoint`, `duration_ms`, `interrupted` | Session mode and tool run time |
+| That Claude Code sent a prompt itself, and the number of a later prompt in its turn | `prompt_origin`, `prompt_repeat` | Prompts that Claude Code sends, and later prompts of one turn |
+| A failed turn, a denied tool call, a change of model | `stop_error`, `from_model`, `switch_source` | A failed turn, a denied tool call and a change of model |
+| The kind of a notification, and the name of a slash command or an MCP prompt that a prompt ran | `notification_type`, `expansion_type`, `command_name`, `command_source` | A notification and a command that a prompt runs |
+| The token counts of a Codex turn | `token_usage`, `model_request_count` | Tokens of a Codex turn |
+
+The collector never sends:
+
+- a prompt, or the arguments of a slash command;
+- a transcript or an assistant message;
+- the content of a file, or the old and new text of an edit;
+- the text of a command, or the text of its output;
+- a path outside the repository, or an absolute path;
+- the text of a notification.
+
+The hook reads a command line and a command's output on this machine to find the kind
+of the command and the links. It keeps those and nothing else of either.
+
 ### Sessions outside repositories
 
 By default your own sessions outside a git repository are not recorded.
