@@ -732,6 +732,7 @@ fn v2_refuses_malformed_pushes() {
         serde_json::json!([{"branch": BRANCH, "sha": HEAD_SHA, "remote": "origin"}]),
         serde_json::json!([{"branch": "a b", "sha": HEAD_SHA}]),
         serde_json::json!([{"branch": "a..b", "sha": HEAD_SHA}]),
+        serde_json::json!([{"branch": "refs/heads/main", "sha": HEAD_SHA}]),
         serde_json::json!([{"branch": BRANCH, "sha": "abc"}]),
         serde_json::json!([{"branch": BRANCH, "sha": HEAD_SHA.to_uppercase()}]),
         serde_json::json!([{"branch": 7, "sha": HEAD_SHA}]),
