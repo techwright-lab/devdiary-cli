@@ -14,6 +14,7 @@ pub mod login;
 mod machine;
 pub mod orchestrators;
 mod ordered;
+mod outcomes;
 pub mod outside;
 pub mod pairing;
 pub mod platform;
@@ -268,7 +269,7 @@ const V1_FIELDS: [&str; 17] = [
     "source",
     "reason",
 ];
-const V2_FIELDS: [&str; 29] = [
+const V2_FIELDS: [&str; 31] = [
     "repository_ref",
     "declared_run_ref",
     "orchestrator",
@@ -298,9 +299,11 @@ const V2_FIELDS: [&str; 29] = [
     "expansion_type",
     "command_name",
     "command_source",
+    "command_kinds",
+    "outcome_urls",
 ];
 // Every other wire value is a token.
-const NOT_TOKENS: [&str; 9] = [
+const NOT_TOKENS: [&str; 11] = [
     "schema_version",
     "commits",
     "overlap_count",
@@ -310,6 +313,8 @@ const NOT_TOKENS: [&str; 9] = [
     "interrupted",
     "pushes",
     "paths",
+    "command_kinds",
+    "outcome_urls",
 ];
 pub(crate) const MAX_DURATION_MS: u64 = 86_400_000;
 const ORCHESTRATOR_REFS: [&str; 3] = [
@@ -404,6 +409,7 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         pushed(&out)?;
         ended_or_switched(&out)?;
         touched(&out)?;
+        acted(&out)?;
         if out
             .get("declared_run_ref")
             .is_some_and(|v| !v.as_str().is_some_and(declared_run_ref))
@@ -522,6 +528,41 @@ fn touched(out: &Object) -> Result<()> {
     });
     if !closes || !valid {
         return Err("invalid_paths".into());
+    }
+    Ok(())
+}
+
+// The kind of a command is claimable from the row that closes its Bash call.
+// A URL is claimable only where the command ran to its end, and only beside a
+// kind that makes or changes a pull request or an issue.
+fn acted(out: &Object) -> Result<()> {
+    let (kinds, urls) = (out.get("command_kinds"), out.get("outcome_urls"));
+    if kinds.is_none() && urls.is_none() {
+        return Ok(());
+    }
+    let event = out.get("event").and_then(Value::as_str);
+    let closes = matches!(event, Some("PostToolUse" | "PostToolUseFailure"))
+        && out.get("tool_name") == Some(&json!("Bash"));
+    let listed = |list: &Value, rule: fn(&str) -> bool| {
+        list.as_array().is_some_and(|list| {
+            (1..=8).contains(&list.len())
+                && list.iter().enumerate().all(|(at, entry)| {
+                    entry.as_str().is_some_and(rule) && !list[..at].contains(entry)
+                })
+        })
+    };
+    let named = kinds.is_some_and(|kinds| listed(kinds, |kind| outcomes::KINDS.contains(&kind)));
+    let acts = kinds.and_then(Value::as_array).is_some_and(|kinds| {
+        kinds
+            .iter()
+            .filter_map(Value::as_str)
+            .any(outcomes::acts_on_github)
+    });
+    let linked = urls.is_none_or(|urls| {
+        acts && event == Some("PostToolUse") && listed(urls, outcomes::outcome_url)
+    });
+    if !closes || !named || !linked {
+        return Err("invalid_outcomes".into());
     }
     Ok(())
 }

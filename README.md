@@ -570,7 +570,7 @@ session and show one run once.
 The scope request lists the optional reply keys this collector understands:
 
 ```text
-DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes, accepts_paths, accepts_events
+DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes, accepts_paths, accepts_outcomes, accepts_events
 ```
 
 The server must send an optional key only to a request that names it in that header.
@@ -840,6 +840,79 @@ A reflog has no finer time than one second. A push that ended in the second in w
 the next `Bash` call started can ride on both rows. The server must count a push once
 for each session, branch and commit.
 
+### What a command did on GitHub
+
+A session that opens a pull request or comments on an issue has done work that no
+commit shows. With a `true` answer to `accepts_outcomes` in the scope reply, the row that
+closes a `Bash` call can carry two optional v2 fields:
+
+```json
+{"command_kinds": ["gh_pr_create"], "outcome_urls": ["https://github.com/acme/demo/pull/12"]}
+```
+
+`command_kinds` names what the command line runs. The hook reads the first words of each
+command of the line and keeps one of eight names:
+
+| Kind | Command |
+| --- | --- |
+| `git_push` | `git push` |
+| `gh_pr_create` | `gh pr create`, `gh pr new` |
+| `gh_pr_merge` | `gh pr merge` |
+| `gh_pr_comment` | `gh pr comment` |
+| `gh_pr_review` | `gh pr review` |
+| `gh_issue_create` | `gh issue create`, `gh issue new` |
+| `gh_issue_comment` | `gh issue comment` |
+| `gh_issue_close` | `gh issue close` |
+
+- The row is `PostToolUse` or `PostToolUseFailure` of `Bash`, for Claude Code and for
+  Codex. A row outside a repository can carry the fields.
+- A line with more than one command has each kind one time, in the order of the line:
+  `git push && gh pr create --fill` gives `git_push` and `gh_pr_create`.
+- The hook reads a command after `;`, `&`, `|` and a new line, in `( )`, in `$( )` and in
+  backquotes. It passes a variable assignment, `env`, `command`, `exec`, `time` and the
+  shell words `if`, `then`, `else`, `elif`, `do`, `while`, `until`, `!` and `{` before a
+  command. It reads `git -C <dir> push` and `gh -R <repository> pr create`.
+- Text is not a command: the hook passes the content of quotes, a comment and a
+  here-document. So `git commit -m "then git push"` has no kind, and the body of
+  `gh pr create --body "$(cat <<'EOF' ... EOF)"` adds none.
+- A command with `--help`, `-h` or `--dry-run` has no kind. A `gh` command with `--web`
+  or `-w` has none, and a `git push` with `-n` has none.
+- The hook does not see a command that the shell finds through an alias, a function, a
+  variable or a script, and it does not read `gh api`. A missing kind is not proof that
+  the session did not push.
+- `git_push` says that the command line had a push. The field `pushes` says what the
+  remote accepted (section "Pushes of the checkout's branch").
+
+`outcome_urls` holds the URLs of pull requests, issues, comments and reviews in the
+command's output:
+
+- Only a `PostToolUse` row carries it, and only when the line has a `gh_` kind. The
+  output of another command is not searched for a row: `gh pr view`, `gh pr list` and
+  `cat` name what the session read. So a URL on a row is a record that the session
+  made or changed.
+- A URL has the form `https://github.com/<owner>/<repository>/pull/<number>` or
+  `.../issues/<number>`, with an optional `#issuecomment-<id>`, `#pullrequestreview-<id>`
+  or `#discussion_r<id>`, and at most 300 characters. A longer path, for example
+  `/pull/12/files`, is not such a URL.
+- One row carries at most 8 URLs, each one time, the first ones of the output.
+- Claude Code gives the output as an object, and the hook reads its `stdout`. Codex gives
+  the output as text. The hook keeps nothing else of the output.
+- `gh pr merge`, `gh pr review` and `gh issue close` print no URL. Their row has the kind
+  only.
+- One line can run a command that makes a record and a command that reads one, for
+  example `gh pr view 5 && gh pr comment 6 -b done`. The row then holds the URLs of
+  both. The hook does not say which command printed a URL.
+- The repository of a URL can be another one than the row's `repository_ref`.
+- Codex has no event for a failed command. A Codex row of a `gh pr create` that failed
+  can hold the URL that the error names.
+
+The command line and its output are read on this machine and are not sent. The answer
+is saved and withdrawn like the answer for `declared_run_ref`.
+
+The shape of the `Bash` input and output comes from real hook input of Claude Code
+2.1.332 and codex-cli 0.172.0. No real session ran `gh` during development: the output
+texts in the tests are written by hand.
+
 No harness can reach the real `~/.claude` or `~/.codex`. Every test module that
 starts a process calls `isolation.guard()` from `setUpModule`: the caller's `HOME`,
 `CODEX_HOME` and `CLAUDE_CONFIG_DIR` leave the process, and a process whose
@@ -925,8 +998,11 @@ entries and asks before writing them), `devdiary doctor` and `devdiary uninstall
   from the checkout's git directory, not from the hook input. From a Claude Code
   prompt the hook keeps one fact: that its text starts with `<task-notification>`. From a
   tool's input the hook keeps the names of the files that the call names, and sends one
-  only as a path inside the checkout (section "Files that a tool call names"). Actor is always unknown; incoming actor claims,
-  prompts, transcripts, the other tool arguments, tool results and extra fields are discarded.
+  only as a path inside the checkout (section "Files that a tool call names"). From a
+  shell command the hook keeps the kinds of the commands it runs, and from the command's
+  output the URLs of pull requests, issues and their comments (section "What a command
+  did on GitHub"). Actor is always unknown; incoming actor claims,
+  prompts, transcripts, the other tool arguments, the rest of a tool result and extra fields are discarded.
   CWD must resolve to the exact consented repository or a descendant; sibling
   worktrees and symlink escapes are excluded, without invoking Git.
 - The dedup tuple matches Python (installation, session, child, event, documented
@@ -935,12 +1011,15 @@ entries and asks before writing them), `devdiary doctor` and `devdiary uninstall
   without delivery IDs get random UUIDs: repeated starts/resumes/ends are not
   collapsed. Stop remains a **turn** observation, not SessionEnd; no completion,
   authorship, human minutes or duration is inferred. No binding support is added.
-- Raw stdin is capped at 16 MiB; fields outside the allowlist (tool
-  responses) are skipped without being parsed into memory. A Claude Code prompt is
+- Raw stdin is capped at 16 MiB; fields outside the allowlist are skipped without
+  being parsed into memory. A Claude Code prompt is
   decoded to compare its start, and is not kept. Of a tool's input, the values of
   `file_path`, `notebook_path` and `command` are decoded: the first two are file names,
-  and of `command` only the file headers of a Codex patch are kept. The other keys of
-  the input are skipped. The hook runs its
+  and of `command` only the file headers of a Codex patch and the kinds of its shell
+  commands are kept. The other keys of the input are skipped. Of a tool's result, the
+  text is decoded when the result is text, and else the value of `stdout`. The hook
+  searches it for the URLs of the section "What a command did on GitHub" and keeps
+  nothing else of it. The other keys of the result are skipped. The hook runs its
   cheap checks first: parse and event allowlist, plan, registration receipt,
   revocation, repository scope, executable fingerprint, and only then the settings
   re-parse and SQLite. A whole-process 700 ms watchdog covers stdin,

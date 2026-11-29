@@ -767,6 +767,178 @@ fn v2_pushes_ride_only_on_the_row_that_closes_a_bash_call_in_a_repository() {
     }
 }
 
+const PULL: &str = "https://github.com/acme/project/pull/12";
+
+fn acting(event: &str, change: serde_json::Value) -> serde_json::Value {
+    let mut row = on_event(event, change);
+    row["tool_name"] = "Bash".into();
+    row
+}
+
+#[test]
+fn v2_a_command_names_its_kinds_and_the_records_it_made() {
+    let config = installation();
+    let comment = format!("{PULL}#issuecomment-99");
+    for (event, change) in [
+        (
+            "PostToolUse",
+            serde_json::json!({"command_kinds": ["git_push"]}),
+        ),
+        (
+            "PostToolUseFailure",
+            serde_json::json!({"command_kinds": ["gh_pr_create"]}),
+        ),
+        (
+            "PostToolUse",
+            serde_json::json!({
+                "command_kinds": [
+                    "git_push", "gh_pr_create", "gh_pr_merge", "gh_pr_comment", "gh_pr_review",
+                    "gh_issue_create", "gh_issue_comment", "gh_issue_close",
+                ],
+            }),
+        ),
+        (
+            "PostToolUse",
+            serde_json::json!({
+                "command_kinds": ["git_push", "gh_pr_comment"], "outcome_urls": [PULL, comment],
+            }),
+        ),
+    ] {
+        let wire = frozen(&config, &acting(event, change.clone())).unwrap();
+        for (field, value) in change.as_object().unwrap() {
+            assert_eq!(&wire[field], value, "{event} {field}");
+        }
+    }
+    let mut outside = acting(
+        "PostToolUse",
+        serde_json::json!({"command_kinds": ["gh_issue_create"], "outcome_urls": [PULL]}),
+    );
+    // An owner's session outside a repository: no repository and no orchestrator.
+    let fields = outside.as_object_mut().unwrap();
+    fields.retain(|key, _| key != "repository_ref" && !key.starts_with("orchestrator"));
+    assert!(frozen(&config, &outside).is_some(), "no repository");
+}
+
+#[test]
+fn v2_refuses_a_kind_or_a_url_that_does_not_fit_its_rule_or_its_row() {
+    let config = installation();
+    let created = serde_json::json!(["gh_pr_create"]);
+    let many: Vec<_> = (1..=9)
+        .map(|n| format!("https://github.com/acme/project/pull/{n}"))
+        .collect();
+    for (event, tool, change) in [
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": []}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": "git_push"}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": ["gh_pr_view"]}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": [1]}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": ["git_push", "git_push"]}),
+        ),
+        (
+            "PreToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": created}),
+        ),
+        (
+            "Stop",
+            "Bash",
+            serde_json::json!({"command_kinds": created}),
+        ),
+        (
+            "PostToolUse",
+            "Edit",
+            serde_json::json!({"command_kinds": created}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"outcome_urls": [PULL]}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": ["git_push"], "outcome_urls": [PULL]}),
+        ),
+        (
+            "PostToolUseFailure",
+            "Bash",
+            serde_json::json!({"command_kinds": created, "outcome_urls": [PULL]}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": created, "outcome_urls": []}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": created, "outcome_urls": [PULL, PULL]}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": created, "outcome_urls": many}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": created, "outcome_urls": PULL}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({
+                "command_kinds": created,
+                "outcome_urls": ["https://github.com/acme/project/pull/12/files"],
+            }),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({
+                "command_kinds": created,
+                "outcome_urls": ["https://example.com/acme/project/pull/12"],
+            }),
+        ),
+    ] {
+        let mut row = acting(event, change.clone());
+        row["tool_name"] = tool.into();
+        assert!(frozen(&config, &row).is_none(), "{event} {tool} {change}");
+    }
+}
+
+#[test]
+fn only_v2_rows_carry_a_kind_or_a_url() {
+    let mut config = installation();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    let mut row = acting(
+        "PostToolUse",
+        serde_json::json!({"command_kinds": ["gh_pr_create"], "outcome_urls": [PULL]}),
+    );
+    row["schema_version"] = 1.into();
+    let wire = frozen(&config, &row).unwrap();
+    assert_eq!(wire.get("command_kinds"), None);
+    assert_eq!(wire.get("outcome_urls"), None);
+}
+
 #[test]
 fn only_v2_rows_carry_pushes() {
     let mut config = installation();

@@ -83,6 +83,7 @@ GATES = {
     "served_tool_timing": "accepts_tool_timing",
     "served_pushes": "accepts_pushes",
     "served_paths": "accepts_paths",
+    "served_outcomes": "accepts_outcomes",
 }
 
 
@@ -2133,6 +2134,156 @@ class LaterEventsHookTest(InstallationFixture, unittest.TestCase):
         with sqlite3.connect(self.outbox / "collector-rust-v1.sqlite3") as db:
             marks = db.execute("SELECT closed_at IS NULL FROM bracket_marks")
             self.assertEqual(marks.fetchall(), [(1,)])
+
+
+PULL = "https://github.com/acme/project/pull/12"
+CREATED = f"Creating pull request for topic into main in acme/project\n\n{PULL}\n"
+
+
+class OutcomesHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self):
+        self.served_outcomes = True
+        self.connect()
+        self.sync()
+
+    def ran(self, command, stdout="", number=1, event="PostToolUse", tool="Bash"):
+        self.hook(
+            self.main,
+            tool_use_id=f"tool-{number}",
+            event=event,
+            tool=tool,
+            fields={
+                "tool_input": {"command": command, "description": "PRIVATE_SENTINEL"},
+                "tool_response": {
+                    "stdout": stdout,
+                    "stderr": f"PRIVATE_SENTINEL {PULL}0",
+                    "interrupted": False,
+                },
+            },
+        )
+
+    def facts(self):
+        return [
+            (row.get("command_kinds"), row.get("outcome_urls")) for row in self.rows()
+        ]
+
+    def test_a_command_that_makes_a_record_names_its_kind_and_the_record(self):
+        self.accepted()
+        self.ran("gh pr create --fill", CREATED)
+        self.assertEqual(self.facts(), [(["gh_pr_create"], [PULL])])
+        self.assertEqual(self.drops(), {})
+
+    def test_neither_fact_is_sent_until_the_scope_accepts_them(self):
+        self.connect()
+        self.ran("gh pr create --fill", CREATED)
+        self.assertEqual(self.facts(), [(None, None)])
+        self.served_outcomes = False
+        self.sync()
+        self.ran("gh pr create --fill", CREATED, number=2)
+        self.assertEqual(self.facts(), [(None, None)])
+        self.assertEqual([b"command_kinds" in raw for raw in self.received], [False])
+        self.assertEqual(self.drops(), {})
+
+    def test_a_command_that_reads_names_no_kind_and_no_record(self):
+        self.accepted()
+        for number, command in enumerate(
+            ("gh pr view 12", "gh pr list", f"echo {PULL}", "git log", "cat notes.md")
+        ):
+            self.ran(command, f"url: {PULL}\n", number=number)
+        self.assertEqual(self.facts(), [(None, None)] * 5)
+
+    def test_a_push_names_its_kind_and_no_record(self):
+        self.accepted()
+        self.ran("git push -u origin HEAD", f"remote: {PULL}\n")
+        self.assertEqual(self.facts(), [(["git_push"], None)])
+
+    def test_a_failed_command_names_its_kind_and_no_record(self):
+        self.accepted()
+        self.ran("gh pr create --fill", CREATED, event="PostToolUseFailure")
+        self.assertEqual(self.facts(), [(["gh_pr_create"], None)])
+
+    def test_only_the_row_that_closes_a_shell_call_carries_the_facts(self):
+        self.accepted()
+        self.ran("gh pr create --fill", CREATED, number=1, event="PreToolUse")
+        self.ran("gh pr create --fill", CREATED, number=2, tool="Read")
+        self.ran("gh pr create --fill", CREATED, number=3, event="Stop")
+        self.assertEqual(self.facts(), [(None, None)] * 3)
+        self.assertEqual(self.drops(), {})
+
+    def test_each_command_of_a_line_names_its_kind_once(self):
+        self.accepted()
+        comment = f"{PULL}#issuecomment-99"
+        self.ran(
+            "git push && gh pr comment 12 -b done; git push; gh issue close 5",
+            f"{comment}\n{comment}\n",
+        )
+        self.assertEqual(
+            self.facts(),
+            [(["git_push", "gh_pr_comment", "gh_issue_close"], [comment])],
+        )
+
+    def test_the_text_of_a_command_is_not_a_command(self):
+        self.accepted()
+        body = "Notes\n\n- run git push\n- gh issue close 5\n"
+        self.ran(
+            f"gh pr create --title t --body \"$(cat <<'EOF'\n{body}EOF\n)\"", CREATED
+        )
+        self.ran("echo 'gh pr merge 12' && git commit -m \"git push\"", number=2)
+        self.assertEqual(self.facts(), [(["gh_pr_create"], [PULL]), (None, None)])
+
+    def test_a_url_that_names_no_record_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        output = (
+            f"{PULL}/files\nhttps://github.com/acme/project/pull/new/topic\n"
+            "https://example.com/acme/project/pull/3\n"
+        )
+        self.ran("gh pr create --fill", output)
+        self.assertEqual(self.facts(), [(["gh_pr_create"], None)])
+        self.assertEqual(self.drops(), {})
+
+    def test_a_row_carries_at_most_eight_records(self):
+        self.accepted()
+        output = "".join(
+            f"https://github.com/acme/project/issues/{n}\n" for n in range(1, 12)
+        )
+        self.ran("gh issue create -t a -b b", output)
+        ((_, urls),) = self.facts()
+        self.assertEqual(
+            urls, [f"https://github.com/acme/project/issues/{n}" for n in range(1, 9)]
+        )
+
+    def test_output_as_text_is_read_like_standard_output(self):
+        self.accepted()
+        self.hook(
+            self.main,
+            fields={
+                "tool_input": {"command": "gh issue comment 5 -b hi"},
+                "tool_response": f"{PULL}#issuecomment-7\n",
+            },
+        )
+        self.assertEqual(
+            self.facts(), [(["gh_issue_comment"], [f"{PULL}#issuecomment-7"])]
+        )
+
+    def test_nothing_else_of_the_command_or_of_its_output_is_sent(self):
+        self.accepted()
+        self.ran("SECRET=PRIVATE_SENTINEL gh pr create -t PRIVATE_SENTINEL", CREATED)
+        self.sync()
+        (sent,) = self.received
+        self.assertNotIn(b"PRIVATE_SENTINEL", sent)
+        self.assertNotIn(b"Creating", sent)
+        self.assertNotIn(f"{PULL}0".encode(), sent)
+        self.assertEqual(json.loads(sent)["outcome_urls"], [PULL])
+
+    def test_the_wire_carries_the_facts_until_the_scope_stops_accepting_them(self):
+        self.accepted()
+        self.ran("gh pr create --fill", CREATED)
+        self.sync()
+        self.served_outcomes = False
+        self.sync()
+        self.ran("gh pr create --fill", CREATED, number=2)
+        self.assertEqual(self.facts(), [(None, None)])
+        self.assertEqual([b"outcome_urls" in raw for raw in self.received], [True])
 
 
 class PushesHookTest(InstallationFixture, unittest.TestCase):
