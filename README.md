@@ -607,7 +607,7 @@ a `SessionStart`, `UserPromptSubmit`, `Stop` or `SessionEnd` row in a tracked re
 
 - `branch`: the short branch name from the checkout's `HEAD` file. The hook leaves it
   out when HEAD is detached or when the name does not fit the wire: it must match
-  `[A-Za-z0-9_:./@+-]{1,200}`, have no `..`, not start with `-` or `/`, and not end
+  `[A-Za-z0-9_:./@+-]{1,200}`, have no `..`, not start with `-`, `/` or `refs/`, and not end
   with `/` or `.lock`.
 - `head_sha`: the commit that HEAD names, 40 hexadecimal characters. The hook reads the
   branch's file under `refs/heads`, or its line in `packed-refs`.

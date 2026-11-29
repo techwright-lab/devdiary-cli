@@ -416,6 +416,8 @@ fn v2_refuses_malformed_checkout_state() {
         ("branch", serde_json::json!("a..b")),
         ("branch", serde_json::json!("-leading")),
         ("branch", serde_json::json!("/leading")),
+        ("branch", serde_json::json!("refs/heads/main")),
+        ("branch", serde_json::json!("refs/topic")),
         ("branch", serde_json::json!("trailing/")),
         ("branch", serde_json::json!("main.lock")),
         ("branch", serde_json::json!("has space")),

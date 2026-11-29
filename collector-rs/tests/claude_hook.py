@@ -1934,11 +1934,14 @@ class CheckoutStateHookTest(InstallationFixture, unittest.TestCase):
 
     def test_a_branch_name_the_wire_refuses_is_left_out_and_the_row_stays(self):
         self.accepted()
-        git("-C", self.main, "checkout", "-q", "-b", "fix/#12")
-        self.stop(self.main)
-        (row,) = self.rows()
-        self.assertNotIn("branch", row)
-        self.assertEqual(row["head_sha"], git("-C", self.main, "rev-parse", "HEAD"))
+        head = git("-C", self.main, "rev-parse", "HEAD")
+        for number, name in enumerate(("fix/#12", "refs/topic", "refs/heads/main")):
+            git("-C", self.main, "checkout", "-q", "-b", name)
+            self.stop(self.main, number)
+        for row in self.rows():
+            self.assertNotIn("branch", row)
+            self.assertEqual(row["head_sha"], head)
+        self.assertEqual(len(self.rows()), 3)
         self.assertEqual(self.drops(), {})
 
     def test_the_wire_carries_the_state(self):

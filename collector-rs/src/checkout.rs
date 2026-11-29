@@ -463,15 +463,21 @@ mod tests {
     fn a_branch_name_the_wire_refuses_keeps_its_commit() {
         let dir = crate::tempdir();
         let gitdir = dir.path().join(".git");
-        on_branch(&gitdir, "fix/#12 caf\u{e9}");
-        loose(&gitdir, "fix/#12 caf\u{e9}", SHA);
-        assert_eq!(
-            head(&gitdir),
-            Head {
-                branch: None,
-                commit: Some(SHA.into())
-            }
-        );
+        for name in ["fix/#12 caf\u{e9}", "refs/topic", "refs/heads/main"] {
+            on_branch(&gitdir, name);
+            loose(&gitdir, name, SHA);
+            assert_eq!(
+                head(&gitdir),
+                Head {
+                    branch: None,
+                    commit: Some(SHA.into())
+                },
+                "{name}"
+            );
+        }
+        on_branch(&gitdir, "refs-topic");
+        loose(&gitdir, "refs-topic", SHA);
+        assert_eq!(head(&gitdir).branch.as_deref(), Some("refs-topic"));
     }
 
     #[test]

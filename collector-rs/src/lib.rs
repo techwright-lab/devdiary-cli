@@ -207,10 +207,13 @@ pub(crate) fn is_sha(s: &str) -> bool {
     hex(s, 40)
 }
 // The server's rule for a short branch name: a token git itself would accept.
+// The server reads a name that starts with `refs/` as a full ref, so a branch
+// that git stores as `refs/heads/refs/x` has no short name the wire can carry.
 pub(crate) fn branch_name(s: &str) -> bool {
     token(s)
         && !s.contains("..")
         && !s.starts_with(['-', '/'])
+        && !s.starts_with("refs/")
         && !s.ends_with('/')
         && !s.ends_with(".lock")
 }
