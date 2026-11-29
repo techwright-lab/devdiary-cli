@@ -809,14 +809,65 @@ fn v2_a_command_names_its_kinds_and_the_records_it_made() {
             assert_eq!(&wire[field], value, "{event} {field}");
         }
     }
-    let mut outside = acting(
-        "PostToolUse",
-        serde_json::json!({"command_kinds": ["gh_issue_create"], "outcome_urls": [PULL]}),
+}
+
+#[test]
+fn v2_a_row_outside_a_repository_carries_no_fact_of_a_later_event_or_command() {
+    let config = installation();
+    for event in ["StopFailure", "Notification", "UserPromptExpansion"] {
+        let row = outside(event, serde_json::json!({}));
+        assert!(frozen(&config, &row).is_some(), "{event}");
+    }
+    for (event, change) in [
+        (
+            "StopFailure",
+            serde_json::json!({"stop_error": "rate_limit"}),
+        ),
+        (
+            "PostModelSwitch",
+            serde_json::json!({"from_model": "claude-sonnet-5-5"}),
+        ),
+        (
+            "PostModelSwitch",
+            serde_json::json!({"switch_source": "user"}),
+        ),
+        (
+            "Notification",
+            serde_json::json!({"notification_type": "idle_prompt"}),
+        ),
+        (
+            "UserPromptExpansion",
+            serde_json::json!({"expansion_type": "slash_command"}),
+        ),
+        (
+            "UserPromptExpansion",
+            serde_json::json!({"command_name": "review"}),
+        ),
+        (
+            "UserPromptExpansion",
+            serde_json::json!({"command_source": "plugin"}),
+        ),
+        (
+            "PostToolUse",
+            serde_json::json!({"command_kinds": ["git_push"]}),
+        ),
+        (
+            "PostToolUse",
+            serde_json::json!({"command_kinds": ["gh_pr_create"], "outcome_urls": [PULL]}),
+        ),
+    ] {
+        assert!(
+            frozen(&config, &outside(event, change.clone())).is_none(),
+            "{event} {change}"
+        );
+    }
+    let mut counted = counting(
+        "Stop",
+        serde_json::json!({"token_usage": usage(), "model_request_count": 3}),
     );
-    // An owner's session outside a repository: no repository and no orchestrator.
-    let fields = outside.as_object_mut().unwrap();
+    let fields = counted.as_object_mut().unwrap();
     fields.retain(|key, _| key != "repository_ref" && !key.starts_with("orchestrator"));
-    assert!(frozen(&config, &outside).is_some(), "no repository");
+    assert!(frozen(&codex(), &counted).is_none(), "tokens");
 }
 
 #[test]

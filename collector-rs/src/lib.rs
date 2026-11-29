@@ -668,7 +668,7 @@ fn timed(out: &Object) -> Result<()> {
 
 // A row outside a repository holds the event, the time and the tool name: that
 // is what the person agreed to. None of these facts rides on it.
-const REPOSITORY_FACTS: [&str; 8] = [
+const REPOSITORY_FACTS: [&str; 19] = [
     "prompt_origin",
     "prompt_repeat",
     "permission_mode",
@@ -677,6 +677,17 @@ const REPOSITORY_FACTS: [&str; 8] = [
     "entrypoint",
     "duration_ms",
     "interrupted",
+    "stop_error",
+    "from_model",
+    "switch_source",
+    "notification_type",
+    "expansion_type",
+    "command_name",
+    "command_source",
+    "command_kinds",
+    "outcome_urls",
+    "token_usage",
+    "model_request_count",
 ];
 fn in_repository(out: &Object) -> Result<()> {
     if !out.contains_key("repository_ref")

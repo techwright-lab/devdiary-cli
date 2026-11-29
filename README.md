@@ -865,7 +865,7 @@ command of the line and keeps one of eight names:
 | `gh_issue_close` | `gh issue close` |
 
 - The row is `PostToolUse` or `PostToolUseFailure` of `Bash`, for Claude Code and for
-  Codex. A row outside a repository can carry the fields.
+  Codex. A row outside a repository carries neither field.
 - A line with more than one command has each kind one time, in the order of the line:
   `git push && gh pr create --fill` gives `git_push` and `gh_pr_create`.
 - The hook reads a command after `;`, `&`, `|` and a new line, in `( )`, in `$( )` and in
@@ -933,7 +933,8 @@ Codex turn carries two optional v2 fields:
   turn in the table `token_sums` of the outbox database, by session, subagent and
   `turn_id`. The table holds numbers only.
 - A request of a session outside the recording scope is not added, and `doctor` does not
-  count it as a drop: the rows of that session are counted.
+  count it as a drop: the rows of that session are counted. A request of a session
+  outside a repository is not added either.
 - `Stop` takes the sum of the main thread's requests in that turn. `SubagentStop` takes
   the sum of that subagent's requests. The two do not overlap: the server adds them.
 - A request to make the context smaller is a request of its turn, and it is in the

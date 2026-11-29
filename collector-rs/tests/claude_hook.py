@@ -2859,6 +2859,38 @@ class OutsideReposHookTest(InstallationFixture, unittest.TestCase):
             )
         self.assertEqual(self.drops(), {"observation_conflict": 1})
 
+    def test_a_later_event_or_command_outside_a_repository_adds_no_fact(self):
+        for served in GATES:
+            setattr(self, served, True)
+        self.served_events = list(NEW_EVENTS + LATER_EVENTS)
+        self.connect()
+        self.sync()
+        self.consent()
+        folder = self.plain_folder()
+        facts = {
+            "prompt_id": "prompt-1",
+            "error": "rate_limit",
+            "from_model": "claude-sonnet-5-5",
+            "to_model": "claude-opus-5-5",
+            "source": "user",
+            "notification_type": "idle_prompt",
+            "expansion_type": "slash_command",
+            "command_name": "review",
+            "command_source": "plugin",
+            "tool_input": {"command": "gh pr create --fill"},
+            "tool_response": {"stdout": f"{PULL}\n"},
+        }
+        events = (*NEW_EVENTS, *LATER_EVENTS, "PostToolUse")
+        for number, event in enumerate(events):
+            self.hook(folder, tool_use_id=f"tool-{number}", event=event, fields=facts)
+        rows = self.rows()
+        self.assertEqual([row["event"] for row in rows], list(events))
+        for row in rows:
+            self.assertEqual(
+                row.keys() - {"prompt_id", "tool_use_id", "tool_name"}, PLAIN_ROW
+            )
+        self.assertEqual(self.drops(), {})
+
     def test_owner_consent_does_not_admit_a_named_run(self):
         self.connect(opt_in=False)
         self.consent()

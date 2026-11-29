@@ -1,6 +1,7 @@
 """Native Codex adapter fixtures. These do not qualify stock Codex."""
 
 import json
+import os
 import subprocess
 import unittest
 
@@ -200,6 +201,21 @@ class CodexHookTest(unittest.TestCase):
         self.fire("Stop", turn_id="turn-1", cwd=elsewhere)
         self.assertEqual(self.drops(), {"outside_scope": 1})
         self.assertEqual(self.sync(), [])
+
+    def test_a_turn_outside_a_repository_carries_no_tokens(self):
+        self.accept_tokens()
+        consent = self.fixture.data / "connection/outbox/record-outside-repos"
+        consent.write_bytes(b"")
+        consent.chmod(0o600)
+        # Not a temporary folder and not in a repository, as in claude_hook.py.
+        folder = isolation.real_home() / f"devdiary-outside-codex-{os.getpid()}"
+        folder.mkdir(exist_ok=True)
+        self.addCleanup(folder.rmdir)
+        self.used(cwd=str(folder))
+        self.fire("Stop", turn_id="turn-1", cwd=str(folder))
+        self.assertEqual(self.tokens(), [("Stop", None, None)])
+        self.assertNotIn("repository_ref", self.fixture.received[-1])
+        self.assertEqual(self.fixture.count("token_sums"), 0)
 
     def test_a_subagent_s_requests_go_to_its_own_end_and_not_to_the_turn_s(self):
         self.accept_tokens()

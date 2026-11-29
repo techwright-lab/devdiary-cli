@@ -1574,7 +1574,7 @@ fn normalize(data: &Object, config: &Object, state: &Path) -> Result<(Object, Op
         _ => &[],
     };
     for (field, key) in renamed {
-        if let Some(value) = named(key) {
+        if let Some(value) = named(key).filter(|_| in_repository(&out)) {
             out.insert((*field).into(), value.clone());
         }
     }
@@ -1784,7 +1784,10 @@ fn outcomes(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
     let ended = text(row, "event")? == "PostToolUse";
     let closes = (ended || text(row, "event")? == "PostToolUseFailure")
         && row.get("tool_name") == Some(&json!("Bash"));
-    let Some(kinds) = data.get(TOOL_COMMANDS).filter(|_| closes) else {
+    let Some(kinds) = data
+        .get(TOOL_COMMANDS)
+        .filter(|_| closes && in_repository(row))
+    else {
         return Ok(());
     };
     if !store.accepts(&OUTCOMES)? {
@@ -1833,6 +1836,9 @@ fn count_tokens(store: &Store, row: &Object, data: &Object) -> Result<()> {
     else {
         return Ok(());
     };
+    if !in_repository(row) {
+        return Ok(());
+    }
     let mut used = Tokens::default();
     for (count, name) in used.iter_mut().zip(REQUEST_COUNTS) {
         *count = match usage.get(name) {
