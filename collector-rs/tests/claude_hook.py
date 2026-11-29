@@ -2137,6 +2137,7 @@ class LaterEventsHookTest(InstallationFixture, unittest.TestCase):
 
 
 PULL = "https://github.com/acme/project/pull/12"
+DEMO = "https://github.com/acme/demo"
 CREATED = f"Creating pull request for topic into main in acme/project\n\n{PULL}\n"
 
 
@@ -2146,7 +2147,16 @@ class OutcomesHookTest(InstallationFixture, unittest.TestCase):
         self.connect()
         self.sync()
 
-    def ran(self, command, stdout="", number=1, event="PostToolUse", tool="Bash"):
+    def ran(
+        self,
+        command,
+        stdout="",
+        number=1,
+        event="PostToolUse",
+        tool="Bash",
+        stderr=f"PRIVATE_SENTINEL {PULL}0",
+        **env,
+    ):
         self.hook(
             self.main,
             tool_use_id=f"tool-{number}",
@@ -2156,10 +2166,11 @@ class OutcomesHookTest(InstallationFixture, unittest.TestCase):
                 "tool_input": {"command": command, "description": "PRIVATE_SENTINEL"},
                 "tool_response": {
                     "stdout": stdout,
-                    "stderr": f"PRIVATE_SENTINEL {PULL}0",
+                    "stderr": stderr,
                     "interrupted": False,
                 },
             },
+            **{"GH_REPO": "", "GH_HOST": "", **env},
         )
 
     def facts(self):
@@ -2300,6 +2311,93 @@ class OutcomesHookTest(InstallationFixture, unittest.TestCase):
         self.ran("gh pr create --fill", CREATED, number=2)
         self.assertEqual(self.facts(), [(None, None)])
         self.assertEqual([b"outcome_urls" in raw for raw in self.received], [True])
+
+    def test_a_merge_or_a_review_that_prints_nothing_names_its_pull_request(self):
+        self.accepted()
+        self.ran("gh pr merge 12 --squash --delete-branch", stderr="")
+        self.ran("gh pr review '#7' --approve -b 5", number=2, stderr="")
+        self.ran("gh -R acme/other pr merge 3", number=3, stderr="")
+        self.assertEqual(
+            self.facts(),
+            [
+                (["gh_pr_merge"], [f"{DEMO}/pull/12"]),
+                (["gh_pr_review"], [f"{DEMO}/pull/7"]),
+                (["gh_pr_merge"], ["https://github.com/acme/other/pull/3"]),
+            ],
+        )
+        self.assertEqual(self.drops(), {})
+
+    def test_a_merge_that_prints_anything_or_fails_names_no_record(self):
+        self.accepted()
+        merged = "! Pull request acme/demo#12 was already merged\n"
+        self.ran("gh pr merge 12", stderr=merged)
+        refused = "GraphQL: Pull Request is not mergeable\n"
+        self.ran("gh pr merge 12 2>&1 | tail -1", refused, number=2, stderr="")
+        self.ran("gh pr merge 12", number=3, stderr="", event="PostToolUseFailure")
+        self.ran("gh pr merge 12 --auto", number=4, stderr="")
+        self.ran("gh pr merge --squash", number=5, stderr="")
+        self.assertEqual(self.facts(), [(["gh_pr_merge"], None)] * 5)
+
+    def test_a_close_names_the_issue_that_its_output_says_it_closed(self):
+        self.accepted()
+        self.ran("gh issue close 5", stderr="\u2713 Closed issue acme/demo#5 (Bug)\n")
+        already = "! Issue acme/demo#6 (Bug) is already closed\n"
+        self.ran("gh issue close 6", number=2, stderr=already)
+        other = "\u2713 Closed issue acme/demo#8 (Other)\n"
+        self.ran("gh issue close 7", other, number=3, stderr="")
+        self.assertEqual(
+            self.facts(),
+            [
+                (["gh_issue_close"], [f"{DEMO}/issues/5"]),
+                (["gh_issue_close"], None),
+                (["gh_issue_close"], None),
+            ],
+        )
+
+    def test_a_bare_number_names_no_record_where_gh_could_pick_another_remote(self):
+        self.accepted()
+        git("-C", self.main, "remote", "add", "upstream", "git@github.com:acme/up.git")
+        self.ran("gh pr merge 12", stderr="")
+        up = "https://github.com/acme/up/pull/12"
+        self.ran(f"gh pr merge {up}", number=2, stderr="")
+        self.assertEqual(
+            self.facts(), [(["gh_pr_merge"], None), (["gh_pr_merge"], [up])]
+        )
+
+    def test_a_variable_that_can_name_another_repository_ends_the_record(self):
+        self.accepted()
+        self.ran("gh pr merge 12", stderr="", GH_REPO="acme/other")
+        self.ran("gh pr merge 12", number=2, stderr="", GH_HOST="ghe.example.com")
+        self.assertEqual(self.facts(), [(["gh_pr_merge"], None)] * 2)
+
+    def test_output_as_text_settles_a_merge_only_when_it_is_empty(self):
+        # Codex gives the output as text, with no exit code.
+        self.accepted()
+        for number, output in enumerate(("", "failed to merge\n"), start=1):
+            self.hook(
+                self.main,
+                tool_use_id=f"tool-{number}",
+                fields={
+                    "tool_input": {"command": "gh pr merge 12"},
+                    "tool_response": output,
+                },
+                GH_REPO="",
+                GH_HOST="",
+            )
+        self.assertEqual(
+            self.facts(),
+            [(["gh_pr_merge"], [f"{DEMO}/pull/12"]), (["gh_pr_merge"], None)],
+        )
+
+    def test_nothing_of_a_named_record_but_its_url_is_sent(self):
+        self.accepted()
+        closed = "\u2713 Closed issue acme/demo#5 (PRIVATE_SENTINEL)\n"
+        self.ran("gh issue close 5 -c PRIVATE_SENTINEL", stderr=closed)
+        self.sync()
+        (sent,) = self.received
+        self.assertNotIn(b"PRIVATE_SENTINEL", sent)
+        self.assertNotIn(b"Closed", sent)
+        self.assertEqual(json.loads(sent)["outcome_urls"], [f"{DEMO}/issues/5"])
 
 
 class PushesHookTest(InstallationFixture, unittest.TestCase):

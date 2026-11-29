@@ -1233,10 +1233,13 @@ impl<'de> serde::Deserialize<'de> for PromptStart {
 /// Where the parser puts the files that a tool call names. No hook input has
 /// this key: the parser keeps only the keys of `HOOK_FIELDS` from the input.
 const TOOL_FILES: &str = "tool_files";
-/// The kinds of the commands that a tool call ran, and the outcome URLs in its
-/// output. The parser keeps them the same way.
+/// The kinds of the commands that a tool call ran, the records they named, and
+/// what the output says of them. The parser keeps them the same way.
 const TOOL_COMMANDS: &str = "tool_commands";
+const TOOL_RECORDS: &str = "tool_records";
 const TOOL_URLS: &str = "tool_urls";
+const TOOL_QUIET: &str = "tool_quiet";
+const TOOL_CLOSED: &str = "tool_closed";
 const MAX_FILES: usize = 8;
 const MAX_FILE_NAME: usize = 4096;
 /// A Codex patch names each file it changes on a line of its own.
@@ -1249,12 +1252,12 @@ const PATCH_HEADERS: [&str; 4] = [
 
 // Keeps two facts of a tool's input and nothing else of it. The file names:
 // the one that a file tool of Claude Code names, and the headers of a Codex
-// patch. And the kinds of the commands in a shell command line. Which of the
-// two a `command` holds is known only with the tool's name.
+// patch. And the commands of a shell command line. Which of the two a
+// `command` holds is known only with the tool's name.
 #[derive(Default)]
 struct ToolInput {
     files: Vec<String>,
-    kinds: Vec<&'static str>,
+    commands: outcomes::Commands,
 }
 impl<'de> serde::Deserialize<'de> for ToolInput {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
@@ -1273,7 +1276,7 @@ impl<'de> serde::Deserialize<'de> for ToolInput {
                 mut map: A,
             ) -> std::result::Result<ToolInput, A::Error> {
                 let (mut named, mut patched) = (Vec::new(), Vec::new());
-                let mut kinds = Vec::new();
+                let mut commands = outcomes::Commands::default();
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "file_path" | "notebook_path" => {
@@ -1284,7 +1287,7 @@ impl<'de> serde::Deserialize<'de> for ToolInput {
                         "command" => {
                             if let Value::String(command) = map.next_value::<Value>()? {
                                 patched = patch_files(&command);
-                                kinds = outcomes::command_kinds(&command);
+                                commands = outcomes::commands(&command);
                             }
                         }
                         _ => {
@@ -1297,45 +1300,61 @@ impl<'de> serde::Deserialize<'de> for ToolInput {
                 named.truncate(MAX_FILES);
                 Ok(ToolInput {
                     files: named,
-                    kinds,
+                    commands,
                 })
             }
         }
         de.deserialize_any(Input)
     }
 }
-// Keeps the outcome URLs of a tool's output and nothing else of it. Codex
-// gives the output as text. Claude Code gives an object, and a command's
-// standard output is its `stdout`.
-struct OutputUrls(Vec<String>);
-impl<'de> serde::Deserialize<'de> for OutputUrls {
+// Keeps three facts of a tool's output and nothing else of it: the outcome
+// URLs, whether it holds any text, and the issues it says were closed. Codex
+// gives the output as text. Claude Code gives an object: the URLs are read
+// from `stdout` only, and `gh` speaks of what it did on `stderr`.
+#[derive(Default)]
+struct ToolOutput {
+    urls: Vec<String>,
+    quiet: bool,
+    closed: Vec<String>,
+}
+impl<'de> serde::Deserialize<'de> for ToolOutput {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
         struct Output;
         impl<'de> serde::de::Visitor<'de> for Output {
-            type Value = Vec<String>;
+            type Value = ToolOutput;
             fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
                 f.write_str("tool output")
             }
-            fn visit_str<E>(self, output: &str) -> std::result::Result<Vec<String>, E> {
-                Ok(outcomes::urls(output))
+            fn visit_str<E>(self, output: &str) -> std::result::Result<ToolOutput, E> {
+                Ok(ToolOutput {
+                    urls: outcomes::urls(output),
+                    quiet: output.trim().is_empty(),
+                    closed: outcomes::closed(output),
+                })
             }
-            drop_other_types!(Vec::new());
+            drop_other_types!(ToolOutput::default());
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
-            ) -> std::result::Result<Vec<String>, A::Error> {
-                let mut found = Vec::new();
+            ) -> std::result::Result<ToolOutput, A::Error> {
+                let (mut found, mut streams) = (ToolOutput::default(), 0);
                 while let Some(key) = map.next_key::<String>()? {
-                    if key == "stdout" {
-                        found = map.next_value::<OutputUrls>()?.0;
+                    if key == "stdout" || key == "stderr" {
+                        let mut stream = map.next_value::<ToolOutput>()?;
+                        streams += usize::from(stream.quiet);
+                        if key == "stdout" {
+                            found.urls = stream.urls;
+                        }
+                        found.closed.append(&mut stream.closed);
                     } else {
                         map.next_value::<serde::de::IgnoredAny>()?;
                     }
                 }
+                found.quiet = streams == 2;
                 Ok(found)
             }
         }
-        de.deserialize_any(Output).map(Self)
+        de.deserialize_any(Output)
     }
 }
 fn patch_files(patch: &str) -> Vec<String> {
@@ -1376,14 +1395,23 @@ fn fields(raw: &[u8], vendor: Vendor) -> Result<Object> {
                     if !input.files.is_empty() {
                         out.insert(TOOL_FILES.into(), input.files.into());
                     }
-                    if !input.kinds.is_empty() {
-                        out.insert(TOOL_COMMANDS.into(), input.kinds.into());
+                    let commands = input.commands;
+                    if !commands.kinds.is_empty() {
+                        out.insert(TOOL_COMMANDS.into(), commands.kinds.into());
+                    }
+                    if !commands.records.is_empty() {
+                        let records = commands.records.into_iter().map(|(k, r)| json!([k, r]));
+                        out.insert(TOOL_RECORDS.into(), records.collect());
                     }
                 } else if key == "tool_response" {
-                    let urls = map.next_value::<OutputUrls>()?.0;
-                    if !urls.is_empty() {
-                        out.insert(TOOL_URLS.into(), urls.into());
+                    let output = map.next_value::<ToolOutput>()?;
+                    if !output.urls.is_empty() {
+                        out.insert(TOOL_URLS.into(), output.urls.into());
                     }
+                    if !output.closed.is_empty() {
+                        out.insert(TOOL_CLOSED.into(), output.closed.into());
+                    }
+                    out.insert(TOOL_QUIET.into(), output.quiet.into());
                 } else {
                     map.next_value::<serde::de::IgnoredAny>()?;
                 }
@@ -1780,7 +1808,7 @@ fn paths(store: &Store, row: &mut Object, data: &Object, gitdir: &Path) -> Resul
 // The kind of a command rides on the row that closes its call. A URL in the
 // output names a record only where the command makes or changes one: the
 // output of a command that reads names what the session looked at.
-fn outcomes(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
+fn outcomes(store: &Store, row: &mut Object, data: &Object, gitdir: Option<&Path>) -> Result<()> {
     let ended = text(row, "event")? == "PostToolUse";
     let closes = (ended || text(row, "event")? == "PostToolUseFailure")
         && row.get("tool_name") == Some(&json!("Bash"));
@@ -1800,10 +1828,66 @@ fn outcomes(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
             .any(outcomes::acts_on_github)
     });
     row.insert("command_kinds".into(), kinds.clone());
-    if let Some(urls) = data.get(TOOL_URLS).filter(|_| acts && ended) {
-        row.insert("outcome_urls".into(), urls.clone());
+    if !acts || !ended {
+        return Ok(());
+    }
+    let mut urls = data
+        .get(TOOL_URLS)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for url in named_records(row, data, gitdir) {
+        if urls.len() < outcomes::MAX_URLS && !urls.contains(&json!(url)) {
+            urls.push(url.into());
+        }
+    }
+    if !urls.is_empty() {
+        row.insert("outcome_urls".into(), urls.into());
     }
     Ok(())
+}
+// The records that a command named by its argument, where its output shows
+// that it acted on them. `gh` takes a bare number in the repository of a
+// remote that it picks, so that is the row's repository only where each
+// remote of the checkout names it.
+fn named_records(row: &Object, data: &Object, gitdir: Option<&Path>) -> Vec<String> {
+    let Some(records) = data.get(TOOL_RECORDS).and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    if outcomes::AMBIENT
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    {
+        return Vec::new();
+    }
+    let quiet = data.get(TOOL_QUIET) == Some(&json!(true));
+    let closed: Vec<String> = data
+        .get(TOOL_CLOSED)
+        .and_then(Value::as_array)
+        .map(|closed| {
+            closed
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let checkout = row
+        .get("repository_ref")
+        .and_then(Value::as_str)
+        .filter(|reference| {
+            gitdir
+                .and_then(checkout::sole_repository)
+                .is_some_and(|found| found.eq_ignore_ascii_case(reference))
+        });
+    records
+        .iter()
+        .filter_map(|record| {
+            let (kind, record) = (record.get(0)?.as_str()?, record.get(1)?.as_str()?);
+            let url = outcomes::record_url(record, checkout)?;
+            outcomes::confirmed(kind, &url, quiet, &closed).then_some(url)
+        })
+        .collect()
 }
 /// The Codex event for one request to the model. It is never a row.
 const MODEL_REQUEST: &str = "PostModelRequest";
@@ -2095,15 +2179,15 @@ fn capture(plan_path: &Path, p: &Object, state: &Path, data: &Object) -> Result<
     {
         row.insert("declared_run_ref".into(), run.into());
     }
-    if let Some(gitdir) = gitdir {
-        bracket(&store, state, &mut row, &gitdir)?;
-        checkout_state(&store, &mut row, &gitdir)?;
-        paths(&store, &mut row, data, &gitdir)?;
+    if let Some(gitdir) = &gitdir {
+        bracket(&store, state, &mut row, gitdir)?;
+        checkout_state(&store, &mut row, gitdir)?;
+        paths(&store, &mut row, data, gitdir)?;
     }
     prompt_facts(&store, &mut row, data)?;
     session_mode(&store, &mut row, data)?;
     tool_timing(&store, &mut row, data)?;
-    outcomes(&store, &mut row, data)?;
+    outcomes(&store, &mut row, data, gitdir.as_deref())?;
     token_usage(&store, &mut row)?;
     release(&store, &row)?;
     // A racing duplicate has the same UUID but a new observation timestamp.

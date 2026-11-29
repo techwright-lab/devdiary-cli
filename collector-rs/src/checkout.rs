@@ -293,6 +293,38 @@ fn remote(config: File) -> Option<(String, String)> {
     github.next().is_none().then_some(found)
 }
 
+/// The repository that each remote of the checkout names, where all name the
+/// same one. `gh` picks `upstream` before `origin`, and a remote's
+/// `gh-resolved` value can name any repository: with one repository there is
+/// nothing to pick.
+pub fn sole_repository(gitdir: &Path) -> Option<String> {
+    let config = read(&common_dir(gitdir)?.join("config"), MAX_CONFIG)?;
+    let (mut section, mut found) = (None, None::<String>);
+    for line in String::from_utf8_lossy(&config).lines().map(str::trim) {
+        if let Some(header) = line.strip_prefix('[') {
+            section = subsection(header, "remote");
+            continue;
+        }
+        let (Some(_), Some((key, value))) = (&section, line.split_once('=')) else {
+            continue;
+        };
+        let (key, value) = (key.trim(), config_value(value));
+        if key.eq_ignore_ascii_case("url") {
+            let repository = github_remote(&value).ok()?;
+            if found
+                .as_ref()
+                .is_some_and(|seen| !seen.eq_ignore_ascii_case(&repository))
+            {
+                return None;
+            }
+            found.get_or_insert(repository);
+        } else if key.eq_ignore_ascii_case("gh-resolved") && value != "base" {
+            return None;
+        }
+    }
+    found
+}
+
 fn remote_url(line: &str, section: &mut Option<String>) -> Option<(String, String)> {
     if let Some(header) = line.strip_prefix('[') {
         *section = subsection(header, "remote");
@@ -445,6 +477,39 @@ mod tests {
             "[remote \"a\"]\n url = git@github.com:acme/a.git\n[remote \"b\"]\n url = git@github.com:acme/b.git\n",
         );
         assert_eq!(resolve(&repo), Checkout::Unresolved);
+    }
+
+    #[test]
+    fn a_bare_number_has_one_repository_only_where_each_remote_names_it() {
+        let dir = crate::tempdir();
+        let gitdir = dir.path().join("r/.git");
+        let project = Some("https://github.com/acme/project".to_owned());
+        for (body, expected) in [
+            (origin("git@github.com:acme/project.git"), project.clone()),
+            (
+                origin("git@github.com:acme/project.git")
+                    + "[remote \"github\"]\n\turl = https://github.com/Acme/Project\n\tgh-resolved = base\n",
+                project.clone(),
+            ),
+            (
+                origin("git@github.com:acme/project.git")
+                    + "[remote \"upstream\"]\n\turl = git@github.com:acme/up.git\n",
+                None,
+            ),
+            (
+                origin("git@github.com:acme/project.git")
+                    + "[remote \"mirror\"]\n\turl = https://gitlab.com/acme/project.git\n",
+                None,
+            ),
+            (
+                origin("git@github.com:acme/project.git") + "\tgh-resolved = acme/up\n",
+                None,
+            ),
+            ("[core]\n\tbare = false\n".to_owned(), None),
+        ] {
+            config(&gitdir, &body);
+            assert_eq!(sole_repository(&gitdir), expected, "{body}");
+        }
     }
 
     #[test]

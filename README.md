@@ -920,7 +920,8 @@ command of the line and keeps one of eight names:
   remote accepted (section "Pushes of the checkout's branch").
 
 `outcome_urls` holds the URLs of pull requests, issues, comments and reviews in the
-command's output:
+command's output, and the record that `gh pr merge`, `gh pr review` or `gh issue close`
+names:
 
 - Only a `PostToolUse` row carries it, and only when the line has a `gh_` kind. The
   output of another command is not searched for a row: `gh pr view`, `gh pr list` and
@@ -933,8 +934,35 @@ command's output:
 - One row carries at most 8 URLs, each one time, the first ones of the output.
 - Claude Code gives the output as an object, and the hook reads its `stdout`. Codex gives
   the output as text. The hook keeps nothing else of the output.
-- `gh pr merge`, `gh pr review` and `gh issue close` print no URL. Their row has the kind
-  only.
+- `gh pr merge`, `gh pr review` and `gh issue close` print no URL. The hook builds the
+  URL of the record from the command's argument, without a request to GitHub:
+  - A URL argument names the record. `gh` also reads `http` and a longer path, so
+    `.../pull/12/files` is pull request 12.
+  - A number, or `#` and a number, names a record of the repository that `-R` or
+    `--repo` names, or else of the row's `repository_ref`. The second needs each remote
+    of the checkout to name that repository, with no `gh-resolved` that names another,
+    because `gh` picks `upstream` before `origin`.
+  - With no argument, `gh pr merge` and `gh pr review` act on the pull request of the
+    current branch. The hook cannot know which one, and leaves the URL out. So does a
+    branch name as the argument.
+  - The hook reads the options of each of the three commands, so a value such as
+    `-b 5` is not taken for the number. An option it does not know leaves the URL
+    out.
+  - A line with `cd`, `pushd` or `popd` gets no URL from a bare number. A line that
+    names `GH_REPO` or `GH_HOST`, or a hook process with either set, gets no URL from
+    an argument at all.
+  - `gh pr merge` with `--auto` or `--disable-auto` merges nothing now, and has no URL.
+- The URL of such a record needs the output to show that the command acted on it.
+  Away from a terminal, `gh pr merge` and `gh pr review` print nothing when they act,
+  and they print an error, "was already merged" or "is already queued to merge" when
+  they do not. So their URL needs an empty output: `stdout` and `stderr` for Claude
+  Code, the text for Codex. `gh issue close` prints `Closed issue OWNER/REPO#N`, or
+  "is already closed" when it closed nothing. Its URL needs that line, with the same
+  repository and number. Any other text in the output, also from another command of the
+  line, leaves the URL out.
+- A merge into a branch with a merge queue prints nothing either. Its URL is sent,
+  though GitHub merges the pull request later. `gh issue close` with the number of a
+  pull request closes the pull request, and the URL then names an issue.
 - One line can run a command that makes a record and a command that reads one, for
   example `gh pr view 5 && gh pr comment 6 -b done`. The row then holds the URLs of
   both. The hook does not say which command printed a URL.
