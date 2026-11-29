@@ -1432,6 +1432,11 @@ fn correlated(
         &serde_json::to_vec(&tuple)?,
     ))
 }
+/// A row outside a repository holds the event, the time and the tool name.
+/// The person agreed to that and to no more, so no later fact rides on it.
+fn in_repository(row: &Object) -> bool {
+    row.contains_key("repository_ref")
+}
 const ATTENDED_ENV: &str = "CLAUDE_CODE_SESSION_ATTENDED";
 const ENTRYPOINT_ENV: &str = "CLAUDE_CODE_ENTRYPOINT";
 
@@ -1440,6 +1445,7 @@ const ENTRYPOINT_ENV: &str = "CLAUDE_CODE_ENTRYPOINT";
 // wait for a capture of their own.
 fn session_mode(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
     if row.get("runtime") != Some(&json!(Vendor::Claude.runtime()))
+        || !in_repository(row)
         || !store.accepts(&SESSION_MODE)?
     {
         return Ok(());
@@ -1464,7 +1470,10 @@ fn session_mode(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
 // The harness's own count of a tool's run time, without the wait for permission.
 fn tool_timing(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
     let event = text(row, "event")?;
-    if !["PostToolUse", "PostToolUseFailure"].contains(&event) || !store.accepts(&TOOL_TIMING)? {
+    if !["PostToolUse", "PostToolUseFailure"].contains(&event)
+        || !in_repository(row)
+        || !store.accepts(&TOOL_TIMING)?
+    {
         return Ok(());
     }
     let failed = event == "PostToolUseFailure";
@@ -1487,7 +1496,10 @@ fn tool_timing(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
 // A later prompt of a running turn has that turn's prompt ID, so its number
 // goes into its observation ID. Past the wire's limit it is a conflict, as before.
 fn prompt_facts(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
-    if text(row, "event")? != "UserPromptSubmit" || !store.accepts(&PROMPT_FACTS)? {
+    if text(row, "event")? != "UserPromptSubmit"
+        || !in_repository(row)
+        || !store.accepts(&PROMPT_FACTS)?
+    {
         return Ok(());
     }
     if data.contains_key(HARNESS_ORIGIN) {

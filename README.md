@@ -476,7 +476,8 @@ connected to and names `devdiary login` for another account.
 ### Sessions outside repositories
 
 By default your own sessions outside a git repository are not recorded.
-`devdiary outside-repos on`, in a terminal, turns that on. A row holds the event, the time and the tool name, never a path. Rows
+`devdiary outside-repos on`, in a terminal, turns that on. A row holds the event, the time and the tool name, never a path. The optional
+fields that a scope key turns on are for rows in a repository: a row outside one carries none of them. Rows
 under `/tmp`, `/var/tmp` and the system temp folder stay out, because background tools
 run throwaway sessions there. A run with an unanswered orchestrator offer stays out too.
 `devdiary outside-repos off` turns it off, with no terminal needed. `doctor`

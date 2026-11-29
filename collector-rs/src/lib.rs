@@ -363,6 +363,7 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         out.insert("repository_ref".into(), config["repository_ref"].clone());
     }
     if version == 2 {
+        in_repository(&out)?;
         orchestrated(&out)?;
         captured(&out)?;
         checked_out(&out)?;
@@ -465,6 +466,27 @@ fn timed(out: &Object) -> Result<()> {
         || interrupted.is_some_and(|v| event != Some("PostToolUseFailure") || !v.is_boolean())
     {
         return Err("invalid_session_facts".into());
+    }
+    Ok(())
+}
+
+// A row outside a repository holds the event, the time and the tool name: that
+// is what the person agreed to. None of these facts rides on it.
+const REPOSITORY_FACTS: [&str; 8] = [
+    "prompt_origin",
+    "prompt_repeat",
+    "permission_mode",
+    "effort",
+    "session_attended",
+    "entrypoint",
+    "duration_ms",
+    "interrupted",
+];
+fn in_repository(out: &Object) -> Result<()> {
+    if !out.contains_key("repository_ref")
+        && REPOSITORY_FACTS.iter().any(|fact| out.contains_key(*fact))
+    {
+        return Err("invalid_repository_facts".into());
     }
     Ok(())
 }

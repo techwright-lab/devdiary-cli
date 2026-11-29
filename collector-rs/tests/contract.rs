@@ -572,6 +572,41 @@ fn v2_session_mode_rides_on_any_row_with_its_own_types() {
     }
 }
 
+fn outside(event: &str, change: serde_json::Value) -> serde_json::Value {
+    // An owner's session outside a repository: no repository and no orchestrator.
+    let mut row = on_event(event, change);
+    let fields = row.as_object_mut().unwrap();
+    fields.retain(|key, _| key != "repository_ref" && !key.starts_with("orchestrator"));
+    row
+}
+
+#[test]
+fn v2_a_row_outside_a_repository_carries_no_fact_of_the_session_or_the_prompt() {
+    let config = installation();
+    assert!(frozen(&config, &outside("Stop", serde_json::json!({}))).is_some());
+    for (event, change) in [
+        ("Stop", serde_json::json!({"permission_mode": "auto"})),
+        ("Stop", serde_json::json!({"effort": "low"})),
+        ("Stop", serde_json::json!({"session_attended": true})),
+        ("Stop", serde_json::json!({"entrypoint": "cli"})),
+        ("PostToolUse", serde_json::json!({"duration_ms": 5})),
+        (
+            "PostToolUseFailure",
+            serde_json::json!({"interrupted": true}),
+        ),
+        (
+            "UserPromptSubmit",
+            serde_json::json!({"prompt_origin": "harness"}),
+        ),
+        ("UserPromptSubmit", serde_json::json!({"prompt_repeat": 2})),
+    ] {
+        assert!(
+            frozen(&config, &outside(event, change.clone())).is_none(),
+            "{event} {change}"
+        );
+    }
+}
+
 #[test]
 fn v2_refuses_session_mode_of_the_wrong_type() {
     for change in [

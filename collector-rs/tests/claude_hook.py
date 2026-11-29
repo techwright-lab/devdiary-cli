@@ -2098,6 +2098,19 @@ class DeclaredRunHookTest(InstallationFixture, unittest.TestCase):
         self.assertEqual(self.declared(), [None])
 
 
+# What each row holds, in a repository or not.
+PLAIN_ROW = {
+    "schema_version",
+    "observation_id",
+    "installation_id",
+    "runtime",
+    "session_id",
+    "event",
+    "observed_at",
+    "attribution_basis",
+}
+
+
 class OutsideReposHookTest(InstallationFixture, unittest.TestCase):
     def consent(self):
         consent = self.outbox / "record-outside-repos"
@@ -2124,6 +2137,42 @@ class OutsideReposHookTest(InstallationFixture, unittest.TestCase):
         row = self.rows()[0]
         self.assertNotIn("repository_ref", row)
         self.assertNotIn(str(folder), json.dumps(row))
+
+    def test_a_row_outside_a_repository_holds_the_event_the_time_and_the_tool(self):
+        for served in GATES:
+            setattr(self, served, True)
+        self.connect()
+        self.sync()
+        self.consent()
+        folder = self.plain_folder()
+        facts = {
+            "prompt_id": "prompt-1",
+            "prompt": "<task-notification> PRIVATE_SENTINEL",
+            "permission_mode": "auto",
+            "effort": {"level": "low"},
+            "duration_ms": 12,
+            "is_interrupt": True,
+        }
+        events = ("UserPromptSubmit", "UserPromptSubmit", "PostToolUse", "Stop")
+        for number, event in enumerate(events):
+            self.hook(
+                folder,
+                tool_use_id=f"tool-{number}",
+                event=event,
+                fields=facts,
+                CLAUDE_CODE_SESSION_ATTENDED="1",
+                CLAUDE_CODE_ENTRYPOINT="cli",
+            )
+        rows = self.rows()
+        # A later prompt of the turn has the ID of the first, as before the facts.
+        self.assertEqual(
+            [row["event"] for row in rows], ["UserPromptSubmit", "PostToolUse", "Stop"]
+        )
+        for row in rows:
+            self.assertEqual(
+                row.keys() - {"prompt_id", "tool_use_id", "tool_name"}, PLAIN_ROW
+            )
+        self.assertEqual(self.drops(), {"observation_conflict": 1})
 
     def test_owner_consent_does_not_admit_a_named_run(self):
         self.connect(opt_in=False)
