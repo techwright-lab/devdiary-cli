@@ -71,7 +71,13 @@ pub(crate) const PATHS: Gate = Gate {
 /// The scope key whose answer is a list: the server learns events one at a
 /// time. The hook sends each of these events only after the list names it.
 const EVENTS_KEY: &str = "accepts_events";
-pub(crate) const GATED_EVENTS: [&str; 3] = ["StopFailure", "PermissionDenied", "PostModelSwitch"];
+pub(crate) const GATED_EVENTS: [&str; 5] = [
+    "StopFailure",
+    "PermissionDenied",
+    "PostModelSwitch",
+    "Notification",
+    "UserPromptExpansion",
+];
 const MAX_EVENT_NAMES: usize = 64;
 const GATES: [&Gate; 7] = [
     &DECLARED_RUN,
@@ -1154,12 +1160,13 @@ mod tests {
         assert_eq!(known(serde_json::json!([])), Some(vec![]));
         assert_eq!(
             known(serde_json::json!([
+                "Setup",
                 "Notification",
                 "PostModelSwitch",
                 "StopFailure",
                 "Stop"
             ])),
-            Some(vec!["StopFailure", "PostModelSwitch"])
+            Some(vec!["StopFailure", "PostModelSwitch", "Notification"])
         );
         for bad in [
             serde_json::json!(true),

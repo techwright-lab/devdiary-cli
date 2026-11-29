@@ -844,6 +844,80 @@ fn v2_refuses_an_error_or_a_switch_on_another_event() {
 }
 
 #[test]
+fn v2_a_notification_names_its_kind_and_an_expansion_its_command() {
+    let config = installation();
+    let notified = on_event(
+        "Notification",
+        serde_json::json!({"notification_type": "idle_prompt"}),
+    );
+    assert_eq!(
+        frozen(&config, &notified).unwrap()["notification_type"],
+        "idle_prompt"
+    );
+    let expanded = on_event(
+        "UserPromptExpansion",
+        serde_json::json!({
+            "expansion_type": "slash_command", "command_name": "review",
+            "command_source": "plugin",
+        }),
+    );
+    let wire = frozen(&config, &expanded).unwrap();
+    assert_eq!(wire["expansion_type"], "slash_command");
+    assert_eq!(wire["command_name"], "review");
+    assert_eq!(wire["command_source"], "plugin");
+    for event in ["Notification", "UserPromptExpansion"] {
+        assert!(
+            frozen(&config, &on_event(event, serde_json::json!({}))).is_some(),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn v2_refuses_a_notification_kind_or_a_command_on_another_event() {
+    let config = installation();
+    for (event, change) in [
+        (
+            "Stop",
+            serde_json::json!({"notification_type": "idle_prompt"}),
+        ),
+        (
+            "UserPromptExpansion",
+            serde_json::json!({"notification_type": "idle_prompt"}),
+        ),
+        (
+            "UserPromptSubmit",
+            serde_json::json!({"command_name": "review"}),
+        ),
+        (
+            "Notification",
+            serde_json::json!({"expansion_type": "slash_command"}),
+        ),
+        (
+            "Notification",
+            serde_json::json!({"command_source": "plugin"}),
+        ),
+        (
+            "Notification",
+            serde_json::json!({"notification_type": "needs input"}),
+        ),
+        (
+            "UserPromptExpansion",
+            serde_json::json!({"command_name": "review now"}),
+        ),
+        (
+            "UserPromptExpansion",
+            serde_json::json!({"command_name": ["review"]}),
+        ),
+    ] {
+        assert!(
+            frozen(&config, &on_event(event, change.clone())).is_none(),
+            "{event} {change}"
+        );
+    }
+}
+
+#[test]
 fn v2_checkout_state_rides_on_a_failed_turn() {
     let wire = frozen(&installation(), &at_checkout("StopFailure")).unwrap();
     assert_eq!(wire["branch"], BRANCH);

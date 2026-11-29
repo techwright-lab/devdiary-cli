@@ -71,6 +71,8 @@ impl Vendor {
                 "StopFailure",
                 "PermissionDenied",
                 "PostModelSwitch",
+                "Notification",
+                "UserPromptExpansion",
             ],
             Self::Codex => &[],
         }
@@ -80,7 +82,7 @@ impl Vendor {
     /// `uninstall` of this build must still read it.
     pub fn registered(self) -> &'static [usize] {
         match self {
-            Self::Claude => &[9, 10, 13],
+            Self::Claude => &[9, 10, 13, 15],
             Self::Codex => &[10],
         }
     }

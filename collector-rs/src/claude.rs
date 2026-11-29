@@ -30,7 +30,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub const EVENTS: [&str; 13] = [
+pub const EVENTS: [&str; 15] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
@@ -44,6 +44,8 @@ pub const EVENTS: [&str; 13] = [
     "StopFailure",
     "PermissionDenied",
     "PostModelSwitch",
+    "Notification",
+    "UserPromptExpansion",
 ];
 const MAX_PLAN: usize = 65536;
 const DECLARED_RUN_ENV: &str = "DEVDIARY_RUN_REF";
@@ -1136,7 +1138,7 @@ fn without(p: &Object, raw: &[u8]) -> Result<Vec<u8>> {
     ordered::render(&ordered, raw)
 }
 
-const HOOK_FIELDS: [&str; 19] = [
+const HOOK_FIELDS: [&str; 23] = [
     "hook_event_name",
     "session_id",
     "cwd",
@@ -1156,6 +1158,10 @@ const HOOK_FIELDS: [&str; 19] = [
     "error",
     "from_model",
     "to_model",
+    "notification_type",
+    "expansion_type",
+    "command_name",
+    "command_source",
 ];
 /// The text Claude Code puts at the start of a prompt that it sends itself
 /// when background work reports back.
@@ -1497,6 +1503,13 @@ fn normalize(data: &Object, config: &Object, state: &Path) -> Result<(Object, Op
             ("model", "to_model"),
             ("from_model", "from_model"),
             ("switch_source", "source"),
+        ],
+        "Notification" => &[("notification_type", "notification_type")],
+        // The command's arguments and the text it expands to are not kept.
+        "UserPromptExpansion" => &[
+            ("expansion_type", "expansion_type"),
+            ("command_name", "command_name"),
+            ("command_source", "command_source"),
         ],
         _ => &[],
     };
@@ -2179,7 +2192,7 @@ mod recovery_tests {
     fn a_plan_of_an_older_release_names_fewer_events_and_still_loads() {
         let (_dir, plan) = fixture(json!({}));
         let written = load(&plan).unwrap();
-        assert_eq!(written["absent_events"].as_array().unwrap().len(), 13);
+        assert_eq!(written["absent_events"].as_array().unwrap().len(), 15);
         let later = Vendor::Claude.added_later();
         let first: Vec<_> = EVENTS.iter().filter(|e| !later.contains(e)).collect();
         let with = |more: &[&str]| {
@@ -2197,6 +2210,8 @@ mod recovery_tests {
         assert!(with(&["PermissionRequest"]).is_ok(), "0.6: 10 events");
         assert!(with(&["PermissionRequest", "StopFailure"]).is_err());
         assert!(with(&["PermissionRequest", "StopFailure", "PermissionDenied"]).is_err());
+        assert!(with(&later[..4]).is_ok(), "13 events");
+        assert!(with(&later[..5]).is_err());
         assert!(with(later).is_ok());
     }
 

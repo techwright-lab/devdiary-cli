@@ -47,6 +47,8 @@ EVENTS = [
     "StopFailure",
     "PermissionDenied",
     "PostModelSwitch",
+    "Notification",
+    "UserPromptExpansion",
 ]
 # The events that 0.6 registered, for either harness.
 EVENTS_OF_0_6 = EVENTS[:10]
@@ -456,7 +458,7 @@ class InstallTest(unittest.TestCase):
         for (entry,) in entries.values():
             self.assertIn(f"'{exe}' hook claude ", entry["hooks"][0]["command"])
         self.assertEqual(exe.stat().st_mode & 0o777, 0o700)
-        self.assertIn("Claude Code   adds 13 hooks to ~/.claude/settings.json", out)
+        self.assertIn("Claude Code   adds 15 hooks to ~/.claude/settings.json", out)
         self.assertNotIn(" hook claude ", out)
         self.assertIn("Self-test passed", out)
         self.assertEqual(self.scheduler.changes(), self.scheduler.started())
@@ -515,7 +517,7 @@ class InstallTest(unittest.TestCase):
             "  Claude Code   removes 10 stale DevDiary hooks from ~/.claude/settings.json",
             lines,
         )
-        self.assertIn("                adds 13 hooks to ~/.claude/settings.json", lines)
+        self.assertIn("                adds 15 hooks to ~/.claude/settings.json", lines)
         # d shows the exact entries to remove before those to add.
         shown = out.index(
             "Stale DevDiary hook entries to remove from ~/.claude/settings.json:"
@@ -661,7 +663,7 @@ class InstallTest(unittest.TestCase):
         )
         for line in [
             "  ✓ Claude Code: ~/.claude/settings.json",
-            "  Claude Code   adds 13 hooks to ~/.claude/settings.json",
+            "  Claude Code   adds 15 hooks to ~/.claude/settings.json",
             "  Approval code: "
             + self.contract.latest.code[:4]
             + "-"
@@ -1656,7 +1658,7 @@ class InstallTest(unittest.TestCase):
         code, err = self.interactive(b"n\n")
         self.assertEqual(code, 2)
         self.assertIn(b"consent_declined", err)
-        self.assertIn(b"adds 13 hooks to ~/.claude/settings.json", self.seen)
+        self.assertIn(b"adds 15 hooks to ~/.claude/settings.json", self.seen)
         self.assertEqual(len(self.contract.starts()), 0)
         self.assertFalse(self.data.exists())
         self.assertEqual(self.settings.read_bytes(), self.original)

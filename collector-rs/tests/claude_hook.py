@@ -1879,6 +1879,8 @@ class PathsHookTest(InstallationFixture, unittest.TestCase):
 
 NEW_EVENTS = ("StopFailure", "PermissionDenied", "PostModelSwitch")
 EVENT_FIELDS = {"stop_error", "model", "from_model", "switch_source"}
+LATER_EVENTS = ("Notification", "UserPromptExpansion")
+LATER_FIELDS = {"notification_type", "expansion_type", "command_name", "command_source"}
 
 
 class NewEventsHookTest(InstallationFixture, unittest.TestCase):
@@ -1941,7 +1943,7 @@ class NewEventsHookTest(InstallationFixture, unittest.TestCase):
         self.assertEqual(self.drops(), {})
 
     def test_only_the_named_events_are_rows(self):
-        self.accepted(["PostModelSwitch", "Notification", "AnEventOfALaterServer"])
+        self.accepted(["PostModelSwitch", "Setup", "AnEventOfALaterServer"])
         self.fire_each()
         self.assertEqual([event for event, _ in self.facts()], ["PostModelSwitch"])
         self.assertEqual(self.drops(), {})
@@ -2017,6 +2019,120 @@ class NewEventsHookTest(InstallationFixture, unittest.TestCase):
         self.sync()
         self.fire("StopFailure", prompt_id="prompt-2", error="rate_limit")
         self.assertEqual(self.rows(), [])
+
+
+class LaterEventsHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self, events=LATER_EVENTS):
+        self.served_events = list(events)
+        self.connect()
+        self.sync()
+
+    def fire(self, event, **fields):
+        fields.setdefault("prompt_id", "prompt-1")
+        self.hook(self.main, event=event, fields=fields)
+
+    def fire_each(self):
+        self.fire("Notification", notification_type="idle_prompt", message="Waiting")
+        self.fire(
+            "UserPromptExpansion",
+            expansion_type="slash_command",
+            command_name="review",
+            command_args="the private part",
+            command_source="plugin",
+            prompt="/review the private part",
+        )
+
+    def facts(self):
+        return [
+            (row["event"], {f: row[f] for f in LATER_FIELDS if f in row})
+            for row in self.rows()
+        ]
+
+    def test_neither_event_is_a_row_or_a_drop_until_the_reply_names_it(self):
+        self.served_events = list(NEW_EVENTS)
+        self.connect()
+        self.sync()
+        self.fire_each()
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.drops(), {})
+
+    def test_a_notification_names_its_kind_and_an_expansion_its_command(self):
+        self.accepted()
+        self.fire_each()
+        self.assertEqual(
+            self.facts(),
+            [
+                ("Notification", {"notification_type": "idle_prompt"}),
+                (
+                    "UserPromptExpansion",
+                    {
+                        "expansion_type": "slash_command",
+                        "command_name": "review",
+                        "command_source": "plugin",
+                    },
+                ),
+            ],
+        )
+        for row in self.rows():
+            self.assertEqual(row["prompt_id"], "prompt-1")
+            self.assertNotIn("tool_name", row)
+        self.assertEqual(self.drops(), {})
+
+    def test_no_text_of_the_notification_or_of_the_command_is_kept(self):
+        self.accepted()
+        self.fire_each()
+        self.sync()
+        sent = b"".join(self.received)
+        for text in (b"Waiting", b"private", b"command_args", b"message"):
+            self.assertNotIn(text, sent)
+        self.assertEqual(len(self.received), 2)
+
+    def test_two_events_of_one_kind_in_one_turn_are_two_rows(self):
+        self.accepted()
+        for _ in range(2):
+            self.fire_each()
+        self.assertEqual([row["event"] for row in self.rows()], list(LATER_EVENTS) * 2)
+        self.assertEqual(self.drops(), {})
+
+    def test_a_value_the_wire_refuses_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        self.fire("Notification", notification_type="needs input")
+        self.fire(
+            "UserPromptExpansion",
+            expansion_type="mcp_prompt",
+            command_name="server:write a plan",
+            command_source=["plugin"],
+        )
+        self.assertEqual(
+            self.facts(),
+            [
+                ("Notification", {}),
+                ("UserPromptExpansion", {"expansion_type": "mcp_prompt"}),
+            ],
+        )
+        self.assertEqual(self.drops(), {})
+
+    def test_other_events_carry_none_of_these_facts(self):
+        self.served_events = list(NEW_EVENTS + LATER_EVENTS)
+        self.connect()
+        self.sync()
+        fields = {"notification_type": "idle_prompt", "command_name": "review"}
+        for number, event in enumerate((*EVENTS, *NEW_EVENTS)):
+            self.hook(
+                self.main, tool_use_id=f"tool-{number}", event=event, fields=fields
+            )
+        rows = self.rows()
+        self.assertEqual(len(rows), len(EVENTS) + len(NEW_EVENTS))
+        for row in rows:
+            self.assertEqual(LATER_FIELDS & row.keys(), set(), row["event"])
+
+    def test_neither_event_ends_a_turn_s_open_bracket(self):
+        self.accepted()
+        self.hook(self.main, tool_use_id="running", event="PreToolUse")
+        self.fire_each()
+        with sqlite3.connect(self.outbox / "collector-rust-v1.sqlite3") as db:
+            marks = db.execute("SELECT closed_at IS NULL FROM bracket_marks")
+            self.assertEqual(marks.fetchall(), [(1,)])
 
 
 class PushesHookTest(InstallationFixture, unittest.TestCase):

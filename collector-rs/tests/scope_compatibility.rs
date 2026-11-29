@@ -268,7 +268,8 @@ fn scope_compatibility_events_answer_is_a_list_of_names() {
         json!([]),
         json!(["StopFailure"]),
         json!(["StopFailure", "PermissionDenied", "PostModelSwitch"]),
-        json!(["Notification", "AnEventOfALaterServer"]),
+        json!(["Notification", "UserPromptExpansion"]),
+        json!(["Setup", "AnEventOfALaterServer"]),
     ] {
         let mut p = payload();
         p["accepts_events"] = answer;

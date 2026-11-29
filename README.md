@@ -677,9 +677,10 @@ none of these fields.
 
 ### A failed turn, a denied tool call and a change of model
 
-`setup` and `upgrade` register three more Claude Code events, so a new registration has
-13 hook entries. `upgrade` shows the entries and asks before it writes them. A
-registration of an older release has 9 or 10 entries and keeps working until `upgrade`.
+`setup` and `upgrade` register three more Claude Code events. With the two events of the
+next section, a new registration has 15 hook entries. `upgrade` shows the entries and
+asks before it writes them. A registration of an older release has 9 or 10 entries and
+keeps working until `upgrade`.
 
 | Event | When Claude Code sends it | What the row adds |
 | --- | --- | --- |
@@ -708,13 +709,62 @@ The scope key for events is a list, because a server learns events one at a time
   `observation_conflict`. A `PostModelSwitch` row has a random ID.
 
 The field names and the meanings come from the Claude Code hooks reference, read on
-2026-11-29. No real session produced these three events during development. The
-reference says that `PostModelSwitch` needs Claude Code 2.1.251 or later. For another
-event, the reference says that Claude Code 2.1.331 opens each interactive session with
-the warning `Unknown hook event "<name>" was ignored` when a settings file names an event
-it does not know. So a Claude Code older than 2.1.251 can show that warning for
-`PostModelSwitch` at each start. This is not verified on an older Claude Code.
-Codex rows carry none of these events.
+2026-11-29. No real session produced these three events during development. Codex rows
+carry none of these events.
+
+### A notification and a command that a prompt runs
+
+`setup` and `upgrade` also register `Notification` and `UserPromptExpansion` for Claude
+Code. Both are in the list of `accepts_events`, and the rules of that list apply: no row
+and no drop until a scope reply names the event.
+
+| Event | When Claude Code sends it | What the row adds |
+| --- | --- | --- |
+| `Notification` | Claude Code tells the person something, for example that it waits for a permission answer or for input. | `notification_type`: the hook's value, for example `permission_prompt` or `idle_prompt`. The `message` and the `title` are not kept. |
+| `UserPromptExpansion` | A prompt runs a slash command or an MCP prompt. It comes before the `UserPromptSubmit` of that prompt. | `expansion_type`: `slash_command` or `mcp_prompt`. `command_name`. `command_source`. The hook's `command_args` and `prompt` are not kept. |
+
+- Each row carries the `prompt_id` of its turn when the hook input has one. Each row has
+  a random ID, because one turn can have more than one of each event.
+- A value that does not match `[A-Za-z0-9_:./@+-]{1,200}` is left out and the row stays. A
+  command name with a space is such a value.
+- Neither event starts or ends a turn on this machine: a commit bracket that is open
+  stays open.
+- An interactive session sends `PermissionRequest` when a permission prompt opens, and
+  `Notification` with `permission_prompt` some seconds later for the same prompt
+  (Claude Code 2.1.332). A `--print` session sends `PermissionRequest` only.
+
+The `Notification` fields come from real hook input of Claude Code 2.1.332. No real
+session produced `UserPromptExpansion` during development; its field names come from the
+hooks reference, read on 2026-11-29.
+
+### The oldest Claude Code for this registration
+
+Use Claude Code 2.1.251 or later. It is the first release that knows each of the 15
+events. The first release of each later event, from the Claude Code changelog and from
+the published packages:
+
+| Event | First release |
+| --- | --- |
+| `PermissionRequest` | 2.0.45 |
+| `StopFailure` | 2.1.78 |
+| `PermissionDenied` | 2.1.89 |
+| `UserPromptExpansion` | 2.1.116 |
+| `PostModelSwitch` | 2.1.251 |
+
+An older Claude Code does not fail. It skips the entry of an event that it does not
+know, and it tells the person at each start. This was checked on Claude Code 2.1.331 with
+`PreSkillShellCommand`, an event that 2.1.332 added:
+
+- An interactive session opens with the dialog `Settings Warning`. The dialog names the
+  settings file and says `Unknown hook event "PreSkillShellCommand" was ignored`. The
+  session starts after the person selects `Continue`. The dialog comes again at the next
+  start.
+- A `--print` session writes the same text to its error output and runs. Its exit code
+  is 0.
+- Both say `the rest of the file is in effect`, and the hooks of the other events ran.
+
+`setup` and `upgrade` do not read the Claude Code version. They write all 15 entries.
+`devdiary uninstall` removes them.
 
 ### Files that a tool call names
 
@@ -809,7 +859,8 @@ and release builds run only `/bin/launchctl` on macOS; release builds run the fi
 UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest, Stop, SubagentStart,
 SubagentStop and SessionEnd, following `src/devdiary/observer_hook.py`, and for StopFailure,
 PermissionDenied and PostModelSwitch (section "A failed turn, a denied tool call and a
-change of model"). It uses
+change of model"), and for Notification and UserPromptExpansion (section "A notification
+and a command that a prompt runs"). It uses
 only the installation's Rust outbox, which the timer's `sync` delivers; it never invokes
 Python, reads a transcript, makes a network call, or reads provider credentials.
 

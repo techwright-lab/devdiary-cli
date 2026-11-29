@@ -268,7 +268,7 @@ const V1_FIELDS: [&str; 17] = [
     "source",
     "reason",
 ];
-const V2_FIELDS: [&str; 25] = [
+const V2_FIELDS: [&str; 29] = [
     "repository_ref",
     "declared_run_ref",
     "orchestrator",
@@ -294,6 +294,10 @@ const V2_FIELDS: [&str; 25] = [
     "from_model",
     "switch_source",
     "paths",
+    "notification_type",
+    "expansion_type",
+    "command_name",
+    "command_source",
 ];
 // Every other wire value is a token.
 const NOT_TOKENS: [&str; 9] = [
@@ -478,13 +482,18 @@ fn captured(out: &Object) -> Result<()> {
 }
 
 // A turn that an error ended names the error. A change of model names the
-// model before it and what made the change.
+// model before it and what made the change. A notification names its kind,
+// and an expanded prompt names the command that it ran.
 fn ended_or_switched(out: &Object) -> Result<()> {
     let event = out.get("event").and_then(Value::as_str);
     let switched = ["from_model", "switch_source"];
+    let expanded = ["expansion_type", "command_name", "command_source"];
     if (out.contains_key("stop_error") && event != Some("StopFailure"))
         || (switched.iter().any(|field| out.contains_key(*field))
             && event != Some("PostModelSwitch"))
+        || (out.contains_key("notification_type") && event != Some("Notification"))
+        || (expanded.iter().any(|field| out.contains_key(*field))
+            && event != Some("UserPromptExpansion"))
     {
         return Err("invalid_event_facts".into());
     }
