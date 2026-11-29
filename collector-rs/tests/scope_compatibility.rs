@@ -69,7 +69,7 @@ fn refresh_over(saved: &str, status: u16, raw: String, want: Want, length: usize
         let request_bytes = socket.read(&mut request).unwrap();
         let sent = String::from_utf8_lossy(&request[..request_bytes]).to_ascii_lowercase();
         assert!(sent.contains(
-            "\r\ndevdiary-scope-keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes, accepts_events\r\n"
+            "\r\ndevdiary-scope-keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes, accepts_paths, accepts_events\r\n"
         ));
         if status == 0 {
             return;
@@ -238,13 +238,14 @@ fn scope_compatibility_refuses_version_lists_pairing_refuses() {
         refresh(200, p, INVALID);
     }
 }
-const GATE_KEYS: [&str; 6] = [
+const GATE_KEYS: [&str; 7] = [
     "accepts_declared_run_ref",
     "accepts_checkout_state",
     "accepts_prompt_origin",
     "accepts_session_mode",
     "accepts_tool_timing",
     "accepts_pushes",
+    "accepts_paths",
 ];
 #[test]
 fn scope_compatibility_gate_answer() {

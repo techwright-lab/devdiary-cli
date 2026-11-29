@@ -13,8 +13,8 @@ use crate::{
     ordered::{self, Json},
     reflog::{self, Appended},
     store::{
-        Bracket, CHECKOUT_STATE, DECLARED_RUN, FINGERPRINT, PROMPT_FACTS, PUSHES, SESSION_MODE,
-        SETTINGS_LOCK, Store, TOOL_TIMING, create_private, owner_writable, private,
+        Bracket, CHECKOUT_STATE, DECLARED_RUN, FINGERPRINT, PATHS, PROMPT_FACTS, PUSHES,
+        SESSION_MODE, SETTINGS_LOCK, Store, TOOL_TIMING, create_private, owner_writable, private,
     },
     text, token,
     vendor::Vendor,
@@ -1162,8 +1162,37 @@ const HOOK_FIELDS: [&str; 19] = [
 const HARNESS_PROMPT: &str = "<task-notification>";
 const HARNESS_ORIGIN: &str = "prompt_origin";
 
+// A value of a type that a visitor has no use for is read and dropped, and
+// costs the event nothing.
+macro_rules! drop_other_types {
+    ($nothing:expr) => {
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok($nothing)
+        }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok($nothing)
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok($nothing)
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok($nothing)
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok($nothing)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok($nothing)
+        }
+    };
+}
+
 // Compares the start of a prompt and keeps none of it. A prompt of another
-// type has no start to compare and costs the event nothing.
+// type has no start to compare.
 struct PromptStart(bool);
 impl<'de> serde::Deserialize<'de> for PromptStart {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
@@ -1176,28 +1205,7 @@ impl<'de> serde::Deserialize<'de> for PromptStart {
             fn visit_str<E>(self, prompt: &str) -> std::result::Result<bool, E> {
                 Ok(prompt.starts_with(HARNESS_PROMPT))
             }
-            fn visit_bool<E>(self, _: bool) -> std::result::Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_i64<E>(self, _: i64) -> std::result::Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_u64<E>(self, _: u64) -> std::result::Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_f64<E>(self, _: f64) -> std::result::Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_unit<E>(self) -> std::result::Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<bool, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(false)
-            }
+            drop_other_types!(false);
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
@@ -1211,6 +1219,75 @@ impl<'de> serde::Deserialize<'de> for PromptStart {
         }
         de.deserialize_any(Start).map(Self)
     }
+}
+
+/// Where the parser puts the files that a tool call names. No hook input has
+/// this key: the parser keeps only the keys of `HOOK_FIELDS` from the input.
+const TOOL_FILES: &str = "tool_files";
+const MAX_FILES: usize = 8;
+const MAX_FILE_NAME: usize = 4096;
+/// A Codex patch names each file it changes on a line of its own.
+const PATCH_HEADERS: [&str; 4] = [
+    "*** Add File: ",
+    "*** Update File: ",
+    "*** Delete File: ",
+    "*** Move to: ",
+];
+
+// Keeps the file names of a tool's input and nothing else of it: the one that
+// a file tool of Claude Code names, and the headers of a Codex patch.
+struct ToolFiles(Vec<String>);
+impl<'de> serde::Deserialize<'de> for ToolFiles {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct Files;
+        impl<'de> serde::de::Visitor<'de> for Files {
+            type Value = Vec<String>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("tool input")
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Vec<String>, E> {
+                Ok(Vec::new())
+            }
+            drop_other_types!(Vec::new());
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Vec<String>, A::Error> {
+                let (mut named, mut patched) = (Vec::new(), Vec::new());
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "file_path" | "notebook_path" => {
+                            if let Value::String(file) = map.next_value::<Value>()? {
+                                named.push(file);
+                            }
+                        }
+                        "command" => {
+                            if let Value::String(patch) = map.next_value::<Value>()? {
+                                patched = patch_files(&patch);
+                            }
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                named.append(&mut patched);
+                named.retain(|file| !file.is_empty() && file.len() <= MAX_FILE_NAME);
+                named.truncate(MAX_FILES);
+                Ok(named)
+            }
+        }
+        de.deserialize_any(Files).map(Self)
+    }
+}
+fn patch_files(patch: &str) -> Vec<String> {
+    let header = |line: &str| {
+        PATCH_HEADERS
+            .iter()
+            .find_map(|start| line.strip_prefix(start))
+            .map(|file| file.trim_end().to_owned())
+    };
+    patch.lines().filter_map(header).take(MAX_FILES).collect()
 }
 
 fn fields(raw: &[u8], vendor: Vendor) -> Result<Object> {
@@ -1235,6 +1312,11 @@ fn fields(raw: &[u8], vendor: Vendor) -> Result<Object> {
                 } else if key == "prompt" && self.0 == Vendor::Claude {
                     if map.next_value::<PromptStart>()?.0 {
                         out.insert(HARNESS_ORIGIN.into(), "harness".into());
+                    }
+                } else if key == "tool_input" {
+                    let files = map.next_value::<ToolFiles>()?.0;
+                    if !files.is_empty() {
+                        out.insert(TOOL_FILES.into(), files.into());
                     }
                 } else {
                     map.next_value::<serde::de::IgnoredAny>()?;
@@ -1588,6 +1670,40 @@ fn bracket(store: &Store, state: &Path, row: &mut Object, gitdir: &Path) -> Resu
     }
     Ok(())
 }
+// A file is named by its path from the top of the checkout. A file outside the
+// checkout, and a name the wire refuses, is left out.
+fn paths(store: &Store, row: &mut Object, data: &Object, gitdir: &Path) -> Result<()> {
+    let closes = ["PostToolUse", "PostToolUseFailure"].contains(&text(row, "event")?);
+    let tool = row.get("tool_name").and_then(Value::as_str);
+    let files = data.get(TOOL_FILES).and_then(Value::as_array);
+    let (Some(files), true, true) = (
+        files,
+        closes && tool.is_some_and(crate::file_tool),
+        row.contains_key("repository_ref"),
+    ) else {
+        return Ok(());
+    };
+    if !store.accepts(&PATHS)? {
+        return Ok(());
+    }
+    let Some(top) = checkout::top(gitdir) else {
+        return Ok(());
+    };
+    let cwd = Path::new(text(data, "cwd")?);
+    let mut found = Vec::<Value>::new();
+    for file in files.iter().filter_map(Value::as_str) {
+        let inside = checkout::inside(&top, &cwd.join(file));
+        if let Some(path) = inside.filter(|path| crate::repository_path(path))
+            && !found.iter().any(|seen| seen == &path)
+        {
+            found.push(path.into());
+        }
+    }
+    if !found.is_empty() {
+        row.insert("paths".into(), found.into());
+    }
+    Ok(())
+}
 // Only a push of the checkout's own branch is read, to the remote that names
 // the repository. Another checkout cannot have this branch, so its push during
 // the call goes elsewhere. A saved upstream can be a shared branch, such as
@@ -1796,6 +1912,7 @@ fn capture(plan_path: &Path, p: &Object, state: &Path, data: &Object) -> Result<
     if let Some(gitdir) = gitdir {
         bracket(&store, state, &mut row, &gitdir)?;
         checkout_state(&store, &mut row, &gitdir)?;
+        paths(&store, &mut row, data, &gitdir)?;
     }
     prompt_facts(&store, &mut row, data)?;
     session_mode(&store, &mut row, data)?;
@@ -2320,5 +2437,71 @@ mod stale_tests {
         assert_eq!(stale_entries(&m.settings, Some(&own)), 1);
         assert_eq!(stale_entries(&m.settings, None), 2);
         assert_eq!(stale_entries(&m.path("missing.json"), None), 0);
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    fn parsed(input: Value, vendor: Vendor) -> Object {
+        let raw = json!({"hook_event_name": "PostToolUse", "session_id": "s", "cwd": "/r",
+            "tool_name": "Edit", "tool_input": input});
+        fields(&serde_json::to_vec(&raw).unwrap(), vendor).unwrap()
+    }
+    fn files(input: Value) -> Option<Value> {
+        parsed(input, Vendor::Claude).get(TOOL_FILES).cloned()
+    }
+
+    #[test]
+    fn only_the_file_name_of_a_tool_input_is_kept() {
+        let edit =
+            json!({"file_path": "/r/src/a.rs", "old_string": "PRIVATE", "new_string": "PRIVATE"});
+        let data = parsed(edit, Vendor::Claude);
+        assert_eq!(data[TOOL_FILES], json!(["/r/src/a.rs"]));
+        assert!(!serde_json::to_string(&data).unwrap().contains("PRIVATE"));
+        assert_eq!(
+            files(json!({"notebook_path": "/r/n.ipynb", "new_source": "PRIVATE"})),
+            Some(json!(["/r/n.ipynb"]))
+        );
+        for other in [
+            json!("/r/a.rs"),
+            json!(7),
+            json!(null),
+            json!([{"file_path": "/r/a.rs"}]),
+            json!({"file_path": 7}),
+            json!({"file_path": ""}),
+            json!({"file_path": "x".repeat(MAX_FILE_NAME + 1)}),
+            json!({"pattern": "/r/a.rs", "path": "/r"}),
+            json!({"command": "cat /r/a.rs"}),
+        ] {
+            assert_eq!(files(other.clone()), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_patch_names_its_files_in_its_headers() {
+        let patch = "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-PRIVATE\n+PRIVATE\n\
+            +*** Add File: not/a/header\n*** Add File: docs/b.md\r\n+PRIVATE\n\
+            *** Delete File: old.txt\n*** Update File: c.rs\n*** Move to: d.rs\n*** End Patch\n";
+        let data = parsed(json!({"command": patch}), Vendor::Codex);
+        assert_eq!(
+            data[TOOL_FILES],
+            json!(["src/a.rs", "docs/b.md", "old.txt", "c.rs", "d.rs"])
+        );
+        assert!(!serde_json::to_string(&data).unwrap().contains("PRIVATE"));
+        let many: String = (0..12).map(|i| format!("*** Add File: f{i}\n")).collect();
+        let kept = files(json!({"command": many})).unwrap();
+        assert_eq!(kept.as_array().unwrap().len(), MAX_FILES);
+        assert_eq!(kept[7], "f7");
+    }
+
+    #[test]
+    fn an_input_key_with_the_parser_s_own_name_is_not_kept() {
+        let raw = json!({"hook_event_name": "PostToolUse", "session_id": "s", "cwd": "/r",
+            "tool_files": ["/r/forged"], "prompt_origin": "harness"});
+        let data = fields(&serde_json::to_vec(&raw).unwrap(), Vendor::Claude).unwrap();
+        assert_eq!(data.get(TOOL_FILES), None);
+        assert_eq!(data.get(HARNESS_ORIGIN), None);
     }
 }

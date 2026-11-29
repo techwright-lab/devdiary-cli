@@ -217,6 +217,27 @@ pub(crate) fn branch_name(s: &str) -> bool {
         && !s.ends_with('/')
         && !s.ends_with(".lock")
 }
+/// The tools whose input names a file: Claude Code's, and Codex's patch tool.
+pub(crate) fn file_tool(name: &str) -> bool {
+    [
+        "Edit",
+        "MultiEdit",
+        "Write",
+        "Read",
+        "NotebookEdit",
+        "apply_patch",
+    ]
+    .contains(&name)
+}
+/// A file's path from the top of its repository. The server takes any text
+/// without a control character; this build sends printable ASCII only, so the
+/// frozen row stays ASCII.
+pub(crate) fn repository_path(s: &str) -> bool {
+    (1..=1024).contains(&s.len())
+        && s.bytes().all(|b| (b' '..=b'~').contains(&b) && b != b'\\')
+        && !s.starts_with('~')
+        && s.split('/').all(|part| !["", ".", ".."].contains(&part))
+}
 pub(crate) fn declared_run_ref(s: &str) -> bool {
     s.strip_prefix("urn:devdiary:run:").is_some_and(uuid)
 }
@@ -247,7 +268,7 @@ const V1_FIELDS: [&str; 17] = [
     "source",
     "reason",
 ];
-const V2_FIELDS: [&str; 24] = [
+const V2_FIELDS: [&str; 25] = [
     "repository_ref",
     "declared_run_ref",
     "orchestrator",
@@ -272,9 +293,10 @@ const V2_FIELDS: [&str; 24] = [
     "stop_error",
     "from_model",
     "switch_source",
+    "paths",
 ];
 // Every other wire value is a token.
-const NOT_TOKENS: [&str; 8] = [
+const NOT_TOKENS: [&str; 9] = [
     "schema_version",
     "commits",
     "overlap_count",
@@ -283,6 +305,7 @@ const NOT_TOKENS: [&str; 8] = [
     "duration_ms",
     "interrupted",
     "pushes",
+    "paths",
 ];
 pub(crate) const MAX_DURATION_MS: u64 = 86_400_000;
 const ORCHESTRATOR_REFS: [&str; 3] = [
@@ -376,6 +399,7 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         timed(&out)?;
         pushed(&out)?;
         ended_or_switched(&out)?;
+        touched(&out)?;
         if out
             .get("declared_run_ref")
             .is_some_and(|v| !v.as_str().is_some_and(declared_run_ref))
@@ -463,6 +487,32 @@ fn ended_or_switched(out: &Object) -> Result<()> {
             && event != Some("PostModelSwitch"))
     {
         return Err("invalid_event_facts".into());
+    }
+    Ok(())
+}
+
+// A file's path is claimable only from the row that closes a file tool's call
+// inside a known repository.
+fn touched(out: &Object) -> Result<()> {
+    let Some(paths) = out.get("paths") else {
+        return Ok(());
+    };
+    let closes = matches!(
+        out.get("event").and_then(Value::as_str),
+        Some("PostToolUse" | "PostToolUseFailure")
+    ) && out
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .is_some_and(file_tool)
+        && out.contains_key("repository_ref");
+    let valid = paths.as_array().is_some_and(|paths| {
+        (1..=8).contains(&paths.len())
+            && paths.iter().enumerate().all(|(at, path)| {
+                path.as_str().is_some_and(repository_path) && !paths[..at].contains(path)
+            })
+    });
+    if !closes || !valid {
+        return Err("invalid_paths".into());
     }
     Ok(())
 }

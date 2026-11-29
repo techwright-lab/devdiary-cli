@@ -570,7 +570,7 @@ session and show one run once.
 The scope request lists the optional reply keys this collector understands:
 
 ```text
-DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes, accepts_events
+DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes, accepts_paths, accepts_events
 ```
 
 The server must send an optional key only to a request that names it in that header.
@@ -716,6 +716,39 @@ it does not know. So a Claude Code older than 2.1.251 can show that warning for
 `PostModelSwitch` at each start. This is not verified on an older Claude Code.
 Codex rows carry none of these events.
 
+### Files that a tool call names
+
+With a `true` answer to `accepts_paths` in the scope reply, the row that closes a file
+tool's call in a tracked repository can carry the optional v2 field `paths`:
+
+```json
+{"tool_name": "Edit", "paths": ["src/app.py"]}
+```
+
+- The file tools are `Edit`, `MultiEdit`, `Write`, `Read` and `NotebookEdit` of Claude
+  Code, and `apply_patch` of Codex. The row is `PostToolUse` or `PostToolUseFailure`.
+- For a Claude Code tool the hook reads `file_path`, or `notebook_path`, from the tool's
+  input. For a Codex patch it reads the lines `*** Add File:`, `*** Update File:`,
+  `*** Delete File:` and `*** Move to:` of the patch text. It keeps no other part of the
+  input: no old text, no new text and no patch body.
+- A path is written from the top of the checkout, with `/` between its parts, for
+  example `src/app.py`. A linked worktree has its own top. A name that is not absolute
+  is read from the session's folder.
+- The hook leaves out a file that is outside the checkout, and it keeps the row. So no
+  row holds a path of your home folder or of another repository.
+- One row carries at most 8 paths, each one time. A patch with more files sends the
+  first 8.
+- The hook sends a path of 1 to 1,024 printable ASCII characters with no `\`. It leaves
+  out any other name, for example one with an accented letter. The server accepts
+  UTF-8; this build keeps the frozen row ASCII.
+- A `Read` is a file tool. The row's `tool_name` says whether the session read the file
+  or changed it. `Grep`, `Glob` and `Bash` name no file here.
+- A submodule's files are left out: the hook finds the top of a checkout from the main
+  repository's `.git` directory or from a linked worktree's pointer.
+
+No Codex run with a real patch produced a row during development. The patch headers come
+from one real `apply_patch` payload, captured on 2026-11-28.
+
 ### Pushes of the checkout's branch
 
 A commit names work on this machine. A push names the branch on GitHub. With a `true`
@@ -839,8 +872,10 @@ entries and asks before writing them), `devdiary doctor` and `devdiary uninstall
   prompt/tool/child IDs, event-specific model/source/reason/tool name and a local
   observation timestamp survive. The branch, the commit and the checkout key come
   from the checkout's git directory, not from the hook input. From a Claude Code
-  prompt the hook keeps one fact: that its text starts with `<task-notification>`. Actor is always unknown; incoming actor claims,
-  prompts, transcripts, tool arguments/results and extra fields are discarded.
+  prompt the hook keeps one fact: that its text starts with `<task-notification>`. From a
+  tool's input the hook keeps the names of the files that the call names, and sends one
+  only as a path inside the checkout (section "Files that a tool call names"). Actor is always unknown; incoming actor claims,
+  prompts, transcripts, the other tool arguments, tool results and extra fields are discarded.
   CWD must resolve to the exact consented repository or a descendant; sibling
   worktrees and symlink escapes are excluded, without invoking Git.
 - The dedup tuple matches Python (installation, session, child, event, documented
@@ -849,9 +884,12 @@ entries and asks before writing them), `devdiary doctor` and `devdiary uninstall
   without delivery IDs get random UUIDs: repeated starts/resumes/ends are not
   collapsed. Stop remains a **turn** observation, not SessionEnd; no completion,
   authorship, human minutes or duration is inferred. No binding support is added.
-- Raw stdin is capped at 16 MiB; fields outside the allowlist (tool input and
+- Raw stdin is capped at 16 MiB; fields outside the allowlist (tool
   responses) are skipped without being parsed into memory. A Claude Code prompt is
-  decoded to compare its start, and is not kept. The hook runs its
+  decoded to compare its start, and is not kept. Of a tool's input, the values of
+  `file_path`, `notebook_path` and `command` are decoded: the first two are file names,
+  and of `command` only the file headers of a Codex patch are kept. The other keys of
+  the input are skipped. The hook runs its
   cheap checks first: parse and event allowlist, plan, registration receipt,
   revocation, repository scope, executable fingerprint, and only then the settings
   re-parse and SQLite. A whole-process 700 ms watchdog covers stdin,

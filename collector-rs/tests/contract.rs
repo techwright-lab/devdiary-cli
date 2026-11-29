@@ -870,3 +870,85 @@ fn only_v2_rows_carry_an_error_or_a_switch() {
         }
     }
 }
+
+fn touching(event: &str, tool: &str, paths: serde_json::Value) -> serde_json::Value {
+    let mut row = on_event(event, serde_json::json!({"paths": paths}));
+    row["tool_name"] = tool.into();
+    row
+}
+
+#[test]
+fn v2_paths_ride_on_the_row_that_closes_a_file_tool_s_call() {
+    let config = installation();
+    let paths = serde_json::json!([
+        "src/app.rs",
+        "docs/a file (1).md",
+        ".github/workflows/ci.yml"
+    ]);
+    for tool in [
+        "Edit",
+        "MultiEdit",
+        "Write",
+        "Read",
+        "NotebookEdit",
+        "apply_patch",
+    ] {
+        for event in ["PostToolUse", "PostToolUseFailure"] {
+            let wire = frozen(&config, &touching(event, tool, paths.clone())).expect(tool);
+            assert_eq!(wire["paths"], paths, "{tool} {event}");
+        }
+    }
+    let eight: Vec<_> = (0..8).map(|i| format!("f{i}")).collect();
+    assert!(frozen(&config, &touching("PostToolUse", "Edit", eight.into())).is_some());
+    let long = serde_json::json!(["a".repeat(1024)]);
+    assert!(frozen(&config, &touching("PostToolUse", "Edit", long)).is_some());
+    for (event, tool) in [
+        ("PreToolUse", "Edit"),
+        ("PostToolUse", "Bash"),
+        ("Stop", "Edit"),
+    ] {
+        assert!(
+            frozen(&config, &touching(event, tool, paths.clone())).is_none(),
+            "{event} {tool}"
+        );
+    }
+    let mut outside = touching("PostToolUse", "Edit", paths);
+    outside["repository_ref"] = serde_json::Value::Null;
+    assert!(frozen(&config, &outside).is_none());
+}
+
+#[test]
+fn v2_refuses_malformed_paths() {
+    let config = installation();
+    let nine: Vec<_> = (0..9).map(|i| format!("f{i}")).collect();
+    for paths in [
+        serde_json::json!([]),
+        serde_json::json!(nine),
+        serde_json::json!("src/app.rs"),
+        serde_json::json!(["src/app.rs", "src/app.rs"]),
+        serde_json::json!([7]),
+        serde_json::json!([""]),
+        serde_json::json!(["/etc/hosts"]),
+        serde_json::json!(["~/notes.md"]),
+        serde_json::json!(["src//app.rs"]),
+        serde_json::json!(["src/"]),
+        serde_json::json!(["./src/app.rs"]),
+        serde_json::json!(["src/../../etc/hosts"]),
+        serde_json::json!(["src\\app.rs"]),
+        serde_json::json!(["src/a\nb.rs"]),
+        serde_json::json!(["src/na\u{ef}ve.rs"]),
+        serde_json::json!(["a".repeat(1025)]),
+    ] {
+        let row = touching("PostToolUse", "Edit", paths.clone());
+        assert!(frozen(&config, &row).is_none(), "{paths}");
+    }
+}
+
+#[test]
+fn only_v2_rows_carry_paths() {
+    let mut config = installation();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    let mut row = touching("PostToolUse", "Edit", serde_json::json!(["src/app.rs"]));
+    row["schema_version"] = 1.into();
+    assert_eq!(frozen(&config, &row).unwrap().get("paths"), None);
+}

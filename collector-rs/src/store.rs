@@ -63,18 +63,24 @@ pub(crate) const PUSHES: Gate = Gate {
     fields: &["pushes"],
     refusal: "pushes_not_accepted",
 };
+pub(crate) const PATHS: Gate = Gate {
+    key: "accepts_paths",
+    fields: &["paths"],
+    refusal: "paths_not_accepted",
+};
 /// The scope key whose answer is a list: the server learns events one at a
 /// time. The hook sends each of these events only after the list names it.
 const EVENTS_KEY: &str = "accepts_events";
 pub(crate) const GATED_EVENTS: [&str; 3] = ["StopFailure", "PermissionDenied", "PostModelSwitch"];
 const MAX_EVENT_NAMES: usize = 64;
-const GATES: [&Gate; 6] = [
+const GATES: [&Gate; 7] = [
     &DECLARED_RUN,
     &CHECKOUT_STATE,
     &PROMPT_FACTS,
     &SESSION_MODE,
     &TOOL_TIMING,
     &PUSHES,
+    &PATHS,
 ];
 // Delivered IDs are kept so a late duplicate hook firing is still deduplicated
 // instead of being resent as a conflicting observation.

@@ -119,6 +119,44 @@ fn repository(gitdir: &Path) -> Option<String> {
     Some(remote(regular(&common.join("config"))?)?.1)
 }
 
+/// The top directory of the working tree that `gitdir` belongs to. A linked
+/// worktree's admin directory names it in its `gitdir` file. A submodule has
+/// no such file, so it has no answer here.
+pub fn top(gitdir: &Path) -> Option<PathBuf> {
+    let dotgit = match fs::symlink_metadata(gitdir.join("commondir")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => gitdir.to_path_buf(),
+        Err(_) => return None,
+        Ok(_) => {
+            let raw = String::from_utf8(read(&gitdir.join("gitdir"), MAX_POINTER)?).ok()?;
+            PathBuf::from(raw.trim_end_matches(['\n', '\r']))
+        }
+    };
+    let top = dotgit.parent()?;
+    let same = fs::canonicalize(git_dir(top)?).ok()? == fs::canonicalize(gitdir).ok()?;
+    (dotgit.file_name()? == ".git" && same).then(|| top.to_path_buf())
+}
+
+/// `file` as a path from `top` with `/` between its parts, when it is inside
+/// `top`. Only names are compared, and one link in the way to the file is
+/// resolved: the hook's cwd can be a link to the checkout.
+pub fn inside(top: &Path, file: &Path) -> Option<String> {
+    let lexical = |file: &Path| {
+        let mut parts = Vec::new();
+        for part in file.strip_prefix(top).ok()?.components() {
+            match part {
+                std::path::Component::Normal(part) => parts.push(part.to_str()?),
+                std::path::Component::CurDir => {}
+                _ => return None,
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("/"))
+    };
+    lexical(file).or_else(|| {
+        let real = fs::canonicalize(file.parent()?).ok()?;
+        lexical(&real.join(file.file_name()?))
+    })
+}
+
 /// The remote branches a push of this checkout's own branch updates, each with
 /// the path of its reflog: the branch of the same name, and then the upstream
 /// that `git push -u` saved. Only the remote that names the repository is
@@ -527,6 +565,70 @@ mod tests {
                 common.join("worktrees/side/../../logs/refs/remotes/origin/side")
             )]
         );
+    }
+
+    #[test]
+    fn the_top_of_a_checkout_is_found_from_its_git_directory() {
+        let dir = crate::tempdir();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let main = repo(&root, "git@github.com:acme/demo.git");
+        assert_eq!(top(&main.join(".git")), Some(main.clone()));
+
+        let admin = main.join(".git/worktrees/side");
+        fs::create_dir_all(&admin).unwrap();
+        fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let tree = root.join("tree");
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+        fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", tree.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(top(&admin), Some(tree.clone()));
+
+        // The admin directory names a tree that does not point back to it.
+        fs::write(
+            admin.join("gitdir"),
+            format!("{}\n", main.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(top(&admin), None);
+        fs::remove_file(admin.join("gitdir")).unwrap();
+        assert_eq!(top(&admin), None);
+    }
+
+    #[test]
+    fn a_file_is_named_from_the_top_only_when_it_is_inside() {
+        let dir = crate::tempdir();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let top = root.join("repo");
+        fs::create_dir_all(top.join("src/deep")).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        for (file, path) in [
+            (top.join("src/app.rs"), Some("src/app.rs")),
+            (
+                top.join("src/./deep/new file.rs"),
+                Some("src/deep/new file.rs"),
+            ),
+            (top.join("src/deep/../app.rs"), Some("src/app.rs")),
+            (top.join("missing/dir/app.rs"), Some("missing/dir/app.rs")),
+            (top.join("missing/../app.rs"), None),
+            (top.clone(), None),
+            (root.join("other/app.rs"), None),
+            (top.join("../other/app.rs"), None),
+            (root.join("repo-2/app.rs"), None),
+            (PathBuf::from("src/app.rs"), None),
+        ] {
+            assert_eq!(inside(&top, &file).as_deref(), path, "{}", file.display());
+        }
+        symlink(&top, root.join("link")).unwrap();
+        assert_eq!(
+            inside(&top, &root.join("link/src/app.rs")).as_deref(),
+            Some("src/app.rs")
+        );
+        symlink(root.join("other"), top.join("out")).unwrap();
+        assert_eq!(inside(&top, &top.join("out/x/../app.rs")), None);
     }
 
     #[test]

@@ -82,6 +82,7 @@ GATES = {
     "served_session_mode": "accepts_session_mode",
     "served_tool_timing": "accepts_tool_timing",
     "served_pushes": "accepts_pushes",
+    "served_paths": "accepts_paths",
 }
 
 
@@ -1745,6 +1746,135 @@ class ToolTimingHookTest(InstallationFixture, unittest.TestCase):
         self.connect()
         self.hook(self.main, event="PostToolUse", fields={"duration_ms": 5})
         self.assertEqual(self.timing(), [{}])
+
+
+class PathsHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self):
+        self.served_paths = True
+        self.connect()
+        self.sync()
+
+    def touch(self, tool, tool_input, cwd=None, number=1, event="PostToolUse"):
+        self.hook(
+            cwd or self.main,
+            tool_use_id=f"tool-{number}",
+            event=event,
+            tool=tool,
+            fields={"tool_input": tool_input},
+        )
+
+    def paths(self):
+        return [row.get("paths") for row in self.rows()]
+
+    def test_a_file_tool_s_row_names_its_file_from_the_top_of_the_checkout(self):
+        self.accepted()
+        file = str(self.main / "src/app.py")
+        edit = {"file_path": file, "old_string": "PRIVATE_SENTINEL"}
+        for number, tool in enumerate(("Edit", "MultiEdit", "Write", "Read")):
+            self.touch(tool, edit, number=number)
+        notebook = {"notebook_path": str(self.main / "n.ipynb"), "new_source": "x"}
+        self.touch("NotebookEdit", notebook, number=8)
+        self.touch("Read", edit, number=9, event="PostToolUseFailure")
+        self.assertEqual(
+            self.paths(), [["src/app.py"]] * 4 + [["n.ipynb"], ["src/app.py"]]
+        )
+        self.assertEqual(self.drops(), {})
+
+    def test_only_the_row_that_closes_a_file_tool_s_call_names_a_file(self):
+        self.accepted()
+        edit = {"file_path": str(self.main / "src/app.py")}
+        self.touch("Edit", edit, number=1, event="PreToolUse")
+        self.touch("Bash", {"command": f"cat {self.main / 'src/app.py'}"}, number=2)
+        self.touch("Grep", {"pattern": "x", "path": str(self.main / "src")}, number=3)
+        self.touch("Bash", edit, number=4)
+        self.assertEqual(self.paths(), [None] * 4)
+
+    def test_a_file_outside_the_checkout_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        other = self.repo("other", "git@github.com:acme/other.git")
+        for number, file in enumerate(
+            (
+                "/etc/hosts",
+                other / "src/app.py",
+                self.main / "../other/src/app.py",
+                self.main,
+                self.root / "main-2/app.py",
+            )
+        ):
+            self.touch("Read", {"file_path": str(file)}, number=number)
+        self.assertEqual(self.paths(), [None] * 5)
+        self.assertEqual(self.drops(), {})
+
+    def test_a_name_from_the_folder_of_the_session_is_named_from_the_top(self):
+        self.accepted()
+        (self.main / "src").mkdir()
+        (self.main / "docs").mkdir()
+        self.touch("Edit", {"file_path": "app.py"}, cwd=self.main / "src", number=1)
+        self.touch(
+            "Edit", {"file_path": "../docs/a.md"}, cwd=self.main / "src", number=2
+        )
+        self.assertEqual(self.paths(), [["src/app.py"], ["docs/a.md"]])
+
+    def test_a_linked_worktree_names_a_file_from_its_own_top(self):
+        self.accepted()
+        tree = self.root / "tree"
+        git("-C", self.main, "worktree", "add", "-q", "-b", "side", tree)
+        self.touch("Write", {"file_path": str(tree / "src/app.py")}, cwd=tree, number=1)
+        self.touch(
+            "Write", {"file_path": str(self.main / "src/app.py")}, cwd=tree, number=2
+        )
+        self.assertEqual(self.paths(), [["src/app.py"], None])
+
+    def test_a_name_the_wire_refuses_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        for number, name in enumerate(
+            ("na\u00efve.py", "a\\b.py", "a\nb.py", "x" * 1025)
+        ):
+            self.touch("Edit", {"file_path": str(self.main / name)}, number=number)
+        self.touch("Edit", {"file_path": str(self.main / "a file (1).py")}, number=9)
+        self.assertEqual(self.paths(), [None] * 4 + [["a file (1).py"]])
+        self.assertEqual(self.drops(), {})
+
+    def test_a_patch_names_each_file_of_its_headers_once(self):
+        self.accepted()
+        patch = (
+            "*** Begin Patch\n*** Update File: src/app.py\n@@\n-PRIVATE_SENTINEL\n"
+            "+PRIVATE_SENTINEL\n*** Add File: docs/new.md\n+PRIVATE_SENTINEL\n"
+            f"*** Update File: {self.main / 'src/app.py'}\n*** Delete File: /etc/hosts\n"
+            "*** Update File: old.py\n*** Move to: new.py\n*** End Patch\n"
+        )
+        self.touch("apply_patch", {"command": patch})
+        self.assertEqual(
+            self.paths(), [["src/app.py", "docs/new.md", "old.py", "new.py"]]
+        )
+
+    def test_no_other_text_of_the_input_reaches_the_outbox_or_the_wire(self):
+        self.accepted()
+        edit = {
+            "file_path": str(self.main / "src/app.py"),
+            "old_string": "PRIVATE_SENTINEL",
+            "new_string": "PRIVATE_SENTINEL",
+            "content": "PRIVATE_SENTINEL",
+        }
+        self.touch("Edit", edit)
+        self.sync()
+        stored = (self.outbox / "collector-rust-v1.sqlite3").read_bytes()
+        (sent,) = self.received
+        for raw in (stored, sent):
+            self.assertNotIn(b"PRIVATE_SENTINEL", raw)
+            self.assertNotIn(str(self.main).encode(), raw)
+        self.assertEqual(json.loads(sent)["paths"], ["src/app.py"])
+
+    def test_no_row_names_a_file_until_a_refresh_says_true(self):
+        self.connect()
+        edit = {"file_path": str(self.main / "src/app.py")}
+        self.touch("Edit", edit, number=1)
+        self.assertEqual(self.paths(), [None])
+        self.served_paths = False
+        self.sync()
+        self.touch("Edit", edit, number=2)
+        self.assertEqual(self.paths(), [None])
+        self.assertEqual([b"paths" in raw for raw in self.received], [False])
 
 
 NEW_EVENTS = ("StopFailure", "PermissionDenied", "PostModelSwitch")
