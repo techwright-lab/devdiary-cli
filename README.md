@@ -939,8 +939,11 @@ command's output:
   example `gh pr view 5 && gh pr comment 6 -b done`. The row then holds the URLs of
   both. The hook does not say which command printed a URL.
 - The repository of a URL can be another one than the row's `repository_ref`.
-- Codex has no event for a failed command. A Codex row of a `gh pr create` that failed
-  can hold the URL that the error names.
+- `gh pr create` fails when the branch has an open pull request, and names it on the
+  line after `already exists:`. The hook leaves out a URL at the start of the line after
+  a line that ends with `already exists:`. Codex has no event for a failed command and
+  gives no exit code, so this text is the only sign there. A Codex row of a command that
+  failed in another way can still hold a URL that its error names.
 
 The command line and its output are read on this machine and are not sent. The answer
 is saved and withdrawn like the answer for `declared_run_ref`.

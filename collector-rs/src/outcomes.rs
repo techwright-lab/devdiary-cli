@@ -79,14 +79,29 @@ fn goes_on(rest: &str) -> bool {
         None => false,
     }
 }
+/// `gh pr create` fails with this text when the branch has an open pull
+/// request, and names that pull request on the next line. The session did not
+/// make it. Codex gives no exit code, so the text is the only sign.
+const EXISTS: &str = "already exists:";
+// The URL starts the line after the one that ends with `EXISTS`.
+fn existing(before: &str) -> bool {
+    let line = before.trim_end_matches([' ', '\t']);
+    line.strip_suffix('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .and_then(|lines| lines.rsplit('\n').next())
+        .is_some_and(|line| line.trim_end().ends_with(EXISTS))
+}
 /// The outcome URLs in a command's output, each one time, the first ones first.
+/// A URL that names a record the command found already there is left out.
 pub(crate) fn urls(output: &str) -> Vec<String> {
     let mut found = Vec::<String>::new();
     let mut rest = output;
     while let Some(at) = rest.find(HOST) {
+        let before = &output[..output.len() - rest.len() + at];
         rest = &rest[at..];
         let len = url_len(rest).filter(|len| !goes_on(&rest[*len..]));
         if let Some(len) = len
+            && !existing(before)
             && !found.iter().any(|seen| seen == &rest[..len])
         {
             found.push(rest[..len].to_owned());
@@ -581,6 +596,23 @@ mod tests {
                 "https://github.com/acme/demo/issues/7",
                 "https://github.com/acme/demo/issues/8",
             ]
+        );
+        let exists = "a pull request for branch \"topic\" into branch \"main\" already exists:\n\
+            https://github.com/acme/demo/pull/7\n";
+        assert_eq!(urls(exists), Vec::<String>::new());
+        let both = format!("https://github.com/acme/demo/pull/8\n{exists}");
+        assert_eq!(urls(&both), vec!["https://github.com/acme/demo/pull/8"]);
+        assert_eq!(
+            urls("already exists:\r\n  \nhttps://github.com/acme/demo/pull/9").len(),
+            1
+        );
+        assert_eq!(
+            urls("already exists:  \r\nhttps://github.com/acme/demo/pull/9"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            urls("already exists: https://github.com/acme/demo/pull/9").len(),
+            1
         );
         let many: String = (1..=20)
             .map(|n| format!("https://github.com/acme/demo/pull/{n}\n"))

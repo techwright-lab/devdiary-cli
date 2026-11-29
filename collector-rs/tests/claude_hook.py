@@ -2265,6 +2265,22 @@ class OutcomesHookTest(InstallationFixture, unittest.TestCase):
             self.facts(), [(["gh_issue_comment"], [f"{PULL}#issuecomment-7"])]
         )
 
+    def test_a_pull_request_that_already_exists_is_not_a_record_the_command_made(self):
+        self.accepted()
+        refused = (
+            'a pull request for branch "topic" into branch "main" already exists:\n'
+            f"{PULL}\n"
+        )
+        # Codex gives the output as text, with no exit code.
+        self.hook(
+            self.main,
+            fields={
+                "tool_input": {"command": "gh pr create --fill"},
+                "tool_response": refused,
+            },
+        )
+        self.assertEqual(self.facts(), [(["gh_pr_create"], None)])
+
     def test_nothing_else_of_the_command_or_of_its_output_is_sent(self):
         self.accepted()
         self.ran("SECRET=PRIVATE_SENTINEL gh pr create -t PRIVATE_SENTINEL", CREATED)
