@@ -44,7 +44,14 @@ EVENTS = [
     "SubagentStart",
     "SubagentStop",
     "SessionEnd",
+    "StopFailure",
+    "PermissionDenied",
+    "PostModelSwitch",
+    "Notification",
+    "UserPromptExpansion",
 ]
+# The events that 0.6 registered, for either harness.
+EVENTS_OF_0_6 = EVENTS[:10]
 COLLECTOR_REF = "urn:devdiary:collector:11111111-1111-4111-8111-111111111111"
 PAPERCLIP = {
     "key": "paperclip",
@@ -196,6 +203,8 @@ class InstallTest(unittest.TestCase):
         self.received_tokens = []
         self.observation_status = 201
         self.orchestrators = None
+        # Optional scope reply keys, each sent only to a request that names it.
+        self.accepted = {}
         self.scope_status = 200
         self.contract = pairing_server.Contract()
         contract = self.contract
@@ -224,6 +233,9 @@ class InstallTest(unittest.TestCase):
                 }
                 if owner.orchestrators is not None:
                     reply["orchestrators"] = owner.orchestrators
+                named = self.headers.get("DevDiary-Scope-Keys", "").split(",")
+                named = [key.strip() for key in named]
+                reply.update({k: v for k, v in owner.accepted.items() if k in named})
                 self.reply(200, reply)
 
             def do_POST(self):
@@ -451,7 +463,7 @@ class InstallTest(unittest.TestCase):
         for (entry,) in entries.values():
             self.assertIn(f"'{exe}' hook claude ", entry["hooks"][0]["command"])
         self.assertEqual(exe.stat().st_mode & 0o777, 0o700)
-        self.assertIn("Claude Code   adds 10 hooks to ~/.claude/settings.json", out)
+        self.assertIn("Claude Code   adds 15 hooks to ~/.claude/settings.json", out)
         self.assertNotIn(" hook claude ", out)
         self.assertIn("Self-test passed", out)
         self.assertEqual(self.scheduler.changes(), self.scheduler.started())
@@ -474,7 +486,7 @@ class InstallTest(unittest.TestCase):
         command = f"'{exe}' hook {vendor} '{plan}' >/dev/null 2>&1 || :"
         entry = {"hooks": [{"type": "command", "command": command, "timeout": 2}]}
         doc = json.loads(settings.read_bytes()) if settings.exists() else {}
-        for event in EVENTS:
+        for event in EVENTS_OF_0_6:
             doc.setdefault("hooks", {}).setdefault(event, []).append(entry)
         settings.write_text(json.dumps(doc, indent=2) + "\n")
         return command
@@ -510,13 +522,13 @@ class InstallTest(unittest.TestCase):
             "  Claude Code   removes 10 stale DevDiary hooks from ~/.claude/settings.json",
             lines,
         )
-        self.assertIn("                adds 10 hooks to ~/.claude/settings.json", lines)
+        self.assertIn("                adds 15 hooks to ~/.claude/settings.json", lines)
         # d shows the exact entries to remove before those to add.
         shown = out.index(
             "Stale DevDiary hook entries to remove from ~/.claude/settings.json:"
         )
         self.assertLess(shown, out.index("Claude Code hook entries to append to"))
-        self.assertEqual(out.count(stale), len(EVENTS))
+        self.assertEqual(out.count(stale), len(EVENTS_OF_0_6))
 
         self.assertNotIn(stale, self.settings.read_text())
         entries = self.owned_entries()
@@ -656,7 +668,7 @@ class InstallTest(unittest.TestCase):
         )
         for line in [
             "  ✓ Claude Code: ~/.claude/settings.json",
-            "  Claude Code   adds 10 hooks to ~/.claude/settings.json",
+            "  Claude Code   adds 15 hooks to ~/.claude/settings.json",
             "  Approval code: "
             + self.contract.latest.code[:4]
             + "-"
@@ -1115,6 +1127,24 @@ class InstallTest(unittest.TestCase):
             ],
             "installed",
         )
+        self.run_collector("upgrade", "--yes")
+        self.assertEqual(
+            sum(len(v) for v in self.owned_entries().values()), len(EVENTS)
+        )
+        self.run_collector("uninstall")
+        self.assertEqual(
+            json.loads(self.settings.read_bytes()), json.loads(self.original)
+        )
+
+    def test_upgrade_takes_over_a_registration_with_the_ten_hooks_of_0_6(self):
+        self.install()
+        for event in EVENTS[len(EVENTS_OF_0_6) :]:
+            self.older_registration(event)
+        self.assertEqual(
+            sum(len(v) for v in self.owned_entries().values()), len(EVENTS_OF_0_6)
+        )
+        report = json.loads(self.run_collector("doctor", "--json").stdout)
+        self.assertEqual(report["registration"]["registration"], "installed")
         self.run_collector("upgrade", "--yes")
         self.assertEqual(
             sum(len(v) for v in self.owned_entries().values()), len(EVENTS)
@@ -1633,7 +1663,7 @@ class InstallTest(unittest.TestCase):
         code, err = self.interactive(b"n\n")
         self.assertEqual(code, 2)
         self.assertIn(b"consent_declined", err)
-        self.assertIn(b"adds 10 hooks to ~/.claude/settings.json", self.seen)
+        self.assertIn(b"adds 15 hooks to ~/.claude/settings.json", self.seen)
         self.assertEqual(len(self.contract.starts()), 0)
         self.assertFalse(self.data.exists())
         self.assertEqual(self.settings.read_bytes(), self.original)

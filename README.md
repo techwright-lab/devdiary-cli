@@ -473,6 +473,42 @@ login says to revoke the connection DevDiary may hold for it.
 `setup` for a harness with a saved connection says which workspace it is
 connected to and names `devdiary login` for another account.
 
+### What the collector sends
+
+The hooks record what Claude Code and Codex sessions do in your tracked repositories.
+The collector sends what a session does, not what you write.
+
+Each row holds the event, its time, the harness, and the IDs of the session, the turn,
+the tool call and the subagent. A row can also hold the tool's name, the model, why a
+session started or ended, the repository, and the commits that a `Bash` call made.
+
+The server turns on each of these with a scope key. Until then the hook does not send
+it. The section tells what the hook reads to make it.
+
+| What | Fields | Section |
+| --- | --- | --- |
+| The branch and the commit of the checkout | `branch`, `head_sha`, `checkout_key` | Branch and commit of the checkout |
+| The pushes of the checkout's branch | `pushes` | Pushes of the checkout's branch |
+| The paths of the files a tool call names, from the top of the repository | `paths` | Files that a tool call names |
+| Links to pull requests, issues, comments and reviews that a command made or changed, and the kind of the command | `outcome_urls`, `command_kinds` | What a command did on GitHub |
+| The mode of the session and a tool's run time | `permission_mode`, `effort`, `session_attended`, `entrypoint`, `duration_ms`, `interrupted` | Session mode and tool run time |
+| That Claude Code sent a prompt itself, and the number of a later prompt in its turn | `prompt_origin`, `prompt_repeat` | Prompts that Claude Code sends, and later prompts of one turn |
+| A failed turn, a denied tool call, a change of model | `stop_error`, `from_model`, `switch_source` | A failed turn, a denied tool call and a change of model |
+| The kind of a notification, and the name of a slash command or an MCP prompt that a prompt ran | `notification_type`, `expansion_type`, `command_name`, `command_source` | A notification and a command that a prompt runs |
+| The token counts of a Codex turn | `token_usage`, `model_request_count` | Tokens of a Codex turn |
+
+The collector never sends:
+
+- a prompt, or the arguments of a slash command;
+- a transcript or an assistant message;
+- the content of a file, or the old and new text of an edit;
+- the text of a command, or the text of its output;
+- a path outside the repository, or an absolute path;
+- the text of a notification.
+
+The hook reads a command line and a command's output on this machine to find the kind
+of the command and the links. It keeps those and nothing else of either.
+
 ### Sessions outside repositories
 
 By default your own sessions outside a git repository are not recorded.
@@ -570,7 +606,7 @@ session and show one run once.
 The scope request lists the optional reply keys this collector understands:
 
 ```text
-DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing
+DevDiary-Scope-Keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes, accepts_paths, accepts_outcomes, accepts_token_usage, accepts_events
 ```
 
 The server must send an optional key only to a request that names it in that header.
@@ -675,6 +711,302 @@ With `accepts_tool_timing`:
 The hook leaves out a value that does not fit its rule and keeps the row. Codex rows carry
 none of these fields.
 
+### A failed turn, a denied tool call and a change of model
+
+`setup` and `upgrade` register three more Claude Code events. With the two events of the
+next section, a new registration has 15 hook entries. `upgrade` shows the entries and
+asks before it writes them. A registration of an older release has 9 or 10 entries and
+keeps working until `upgrade`.
+
+| Event | When Claude Code sends it | What the row adds |
+| --- | --- | --- |
+| `StopFailure` | An API error ends a turn. No `Stop` follows. | `stop_error`: the hook's `error`, for example `rate_limit` or `server_error` |
+| `PermissionDenied` | Auto mode refuses a tool call. A refusal by the person, by a deny rule or by a `PreToolUse` hook does not send it. | `tool_name` and `tool_use_id`, as on a tool row. The hook's `reason` is not kept. |
+| `PostModelSwitch` | The model of the session changes, also when Claude Code changes it: a fallback, or the model restored on resume. | `model`: the hook's `to_model`. `from_model`. `switch_source`: the hook's `source`, one of `command`, `picker`, `sdk`, `auto`, `resume` |
+
+The scope key for events is a list, because a server learns events one at a time:
+
+```json
+{"accepts_events": ["StopFailure", "PermissionDenied", "PostModelSwitch"]}
+```
+
+- The hook sends one of these events only after a scope reply names it. Until then the
+  event is no row and no drop: `doctor` does not count it.
+- The hook ignores a name in the list that it does not know. A value that is not a list
+  of strings makes the reply invalid (`scope_refresh_invalid_response`).
+- A reply without the key, or without schema v2, turns the three events off. The outbox
+  refuses a row of an event that is off (`event_not_accepted`).
+- `StopFailure` is a turn's end. It carries the checkout state when `accepts_checkout_state`
+  is `true`. It also closes the commit brackets that the turn left open, and it does this
+  before the server accepts the event.
+- A value that does not match `[A-Za-z0-9_:./@+-]{1,200}` is left out and the row stays. A
+  model name with `[1m]` is such a value.
+- The second `StopFailure` of one turn has the ID of the first and is dropped as
+  `observation_conflict`. A `PostModelSwitch` row has a random ID.
+
+The field names and the meanings come from the Claude Code hooks reference, read on
+2026-11-29. No real session produced these three events during development. Codex rows
+carry none of these events.
+
+### A notification and a command that a prompt runs
+
+`setup` and `upgrade` also register `Notification` and `UserPromptExpansion` for Claude
+Code. Both are in the list of `accepts_events`, and the rules of that list apply: no row
+and no drop until a scope reply names the event.
+
+| Event | When Claude Code sends it | What the row adds |
+| --- | --- | --- |
+| `Notification` | Claude Code tells the person something, for example that it waits for a permission answer or for input. | `notification_type`: the hook's value, for example `permission_prompt` or `idle_prompt`. The `message` and the `title` are not kept. |
+| `UserPromptExpansion` | A prompt runs a slash command or an MCP prompt. It comes before the `UserPromptSubmit` of that prompt. | `expansion_type`: `slash_command` or `mcp_prompt`. `command_name`. `command_source`. The hook's `command_args` and `prompt` are not kept. |
+
+- Each row carries the `prompt_id` of its turn when the hook input has one. Each row has
+  a random ID, because one turn can have more than one of each event.
+- A value that does not match `[A-Za-z0-9_:./@+-]{1,200}` is left out and the row stays. A
+  command name with a space is such a value.
+- Neither event starts or ends a turn on this machine: a commit bracket that is open
+  stays open.
+- An interactive session sends `PermissionRequest` when a permission prompt opens, and
+  `Notification` with `permission_prompt` some seconds later for the same prompt
+  (Claude Code 2.1.332). A `--print` session sends `PermissionRequest` only.
+
+The `Notification` fields come from real hook input of Claude Code 2.1.332. No real
+session produced `UserPromptExpansion` during development; its field names come from the
+hooks reference, read on 2026-11-29.
+
+### The oldest Claude Code for this registration
+
+Use Claude Code 2.1.251 or later. It is the first release that knows each of the 15
+events. The first release of each later event, from the Claude Code changelog and from
+the published packages:
+
+| Event | First release |
+| --- | --- |
+| `PermissionRequest` | 2.0.45 |
+| `StopFailure` | 2.1.78 |
+| `PermissionDenied` | 2.1.89 |
+| `UserPromptExpansion` | 2.1.116 |
+| `PostModelSwitch` | 2.1.251 |
+
+An older Claude Code does not fail. It skips the entry of an event that it does not
+know, and it tells the person at each start. This was checked on Claude Code 2.1.331 with
+`PreSkillShellCommand`, an event that 2.1.332 added:
+
+- An interactive session opens with the dialog `Settings Warning`. The dialog names the
+  settings file and says `Unknown hook event "PreSkillShellCommand" was ignored`. The
+  session starts after the person selects `Continue`. The dialog comes again at the next
+  start.
+- A `--print` session writes the same text to its error output and runs. Its exit code
+  is 0.
+- Both say `the rest of the file is in effect`, and the hooks of the other events ran.
+
+`setup` and `upgrade` do not read the Claude Code version. They write all 15 entries.
+`devdiary uninstall` removes them.
+
+### Files that a tool call names
+
+With a `true` answer to `accepts_paths` in the scope reply, the row that closes a file
+tool's call in a tracked repository can carry the optional v2 field `paths`:
+
+```json
+{"tool_name": "Edit", "paths": ["src/app.py"]}
+```
+
+- The file tools are `Edit`, `MultiEdit`, `Write`, `Read` and `NotebookEdit` of Claude
+  Code, and `apply_patch` of Codex. The row is `PostToolUse` or `PostToolUseFailure`.
+- For a Claude Code tool the hook reads `file_path`, or `notebook_path`, from the tool's
+  input. For a Codex patch it reads the lines `*** Add File:`, `*** Update File:`,
+  `*** Delete File:` and `*** Move to:` of the patch text. It keeps no other part of the
+  input: no old text, no new text and no patch body.
+- A path is written from the top of the checkout, with `/` between its parts, for
+  example `src/app.py`. A linked worktree has its own top. A name that is not absolute
+  is read from the session's folder.
+- The hook leaves out a file that is outside the checkout, and it keeps the row. So no
+  row holds a path of your home folder or of another repository.
+- One row carries at most 8 paths, each one time. A patch with more files sends the
+  first 8.
+- The hook sends a path of 1 to 1,024 printable ASCII characters with no `\`. It leaves
+  out any other name, for example one with an accented letter. The server accepts
+  UTF-8; this build keeps the frozen row ASCII.
+- A `Read` is a file tool. The row's `tool_name` says whether the session read the file
+  or changed it. `Grep`, `Glob` and `Bash` name no file here.
+- A submodule's files are left out: the hook finds the top of a checkout from the main
+  repository's `.git` directory or from a linked worktree's pointer.
+
+No Codex run with a real patch produced a row during development. The patch headers come
+from one real `apply_patch` payload, captured on 2026-11-28.
+
+### Pushes of the checkout's branch
+
+A commit names work on this machine. A push names the branch on GitHub. With a `true`
+answer to `accepts_pushes` in the scope reply, the row that closes a `Bash` call in a
+tracked repository can carry the optional v2 field `pushes`:
+
+```json
+{"pushes": [{"branch": "feat/login", "sha": "0123456789abcdef0123456789abcdef01234567"}]}
+```
+
+`branch` is the name of the remote branch, without the remote's name. `sha` is the commit
+that the push moved it to. One row carries at most 8 pushes, and at most 4 for one branch.
+
+Git writes the line `update by push` to the reflog of a remote branch after the remote
+accepts a push. At the end of a `Bash` call, the hook reads the end of at most two of
+these reflogs, and it keeps the lines that git wrote between the start and the end of the
+call. It starts no git process and it does not read the command. The two reflogs are:
+
+- the remote branch with the name of the checkout's own branch;
+- the upstream that git saved for that branch, when its name is different. Here the hook
+  keeps only a push of the commit that HEAD names at the end of the call. The upstream
+  can be a shared branch: `git worktree add -b topic <dir> origin/main` saves
+  `origin/main`, and the checkout of `main` can push during the call.
+
+The hook reads only the remote that names the repository: `origin`, or the only remote
+with a GitHub URL. A second worktree cannot have the same branch checked out, so its
+ordinary push during the call goes to another branch, and the hook does not read it.
+
+What the hook does not see:
+
+- a push of a branch other than the checkout's own, or to another remote;
+- a push when HEAD is detached, or when the command changed the branch after the push;
+- a push to another name without `-u`, or with `-u` when the command made a commit after
+  the push;
+- a push that deleted a branch, and a push that the remote refused;
+- a push in a repository with reftable storage, or with `core.logAllRefUpdates` off.
+
+A reflog has no finer time than one second. A push that ended in the second in which
+the next `Bash` call started can ride on both rows. The server must count a push once
+for each session, branch and commit.
+
+### What a command did on GitHub
+
+A session that opens a pull request or comments on an issue has done work that no
+commit shows. With a `true` answer to `accepts_outcomes` in the scope reply, the row that
+closes a `Bash` call can carry two optional v2 fields:
+
+```json
+{"command_kinds": ["gh_pr_create"], "outcome_urls": ["https://github.com/acme/demo/pull/12"]}
+```
+
+`command_kinds` names what the command line runs. The hook reads the first words of each
+command of the line and keeps one of eight names:
+
+| Kind | Command |
+| --- | --- |
+| `git_push` | `git push` |
+| `gh_pr_create` | `gh pr create`, `gh pr new` |
+| `gh_pr_merge` | `gh pr merge` |
+| `gh_pr_comment` | `gh pr comment` |
+| `gh_pr_review` | `gh pr review` |
+| `gh_issue_create` | `gh issue create`, `gh issue new` |
+| `gh_issue_comment` | `gh issue comment` |
+| `gh_issue_close` | `gh issue close` |
+
+- The row is `PostToolUse` or `PostToolUseFailure` of `Bash`, for Claude Code and for
+  Codex. A row outside a repository carries neither field.
+- A line with more than one command has each kind one time, in the order of the line:
+  `git push && gh pr create --fill` gives `git_push` and `gh_pr_create`.
+- The hook reads a command after `;`, `&`, `|` and a new line, in `( )`, in `$( )` and in
+  backquotes. It passes a variable assignment, `env`, `command`, `exec`, `time` and the
+  shell words `if`, `then`, `else`, `elif`, `do`, `while`, `until`, `!` and `{` before a
+  command. It reads `git -C <dir> push` and `gh -R <repository> pr create`.
+- Text is not a command: the hook passes the content of quotes, a comment and a
+  here-document. So `git commit -m "then git push"` has no kind, and the body of
+  `gh pr create --body "$(cat <<'EOF' ... EOF)"` adds none.
+- A command with `--help`, `-h` or `--dry-run` has no kind. A `gh` command with `--web`
+  or `-w` has none, and a `git push` with `-n` has none.
+- The hook does not see a command that the shell finds through an alias, a function, a
+  variable or a script, and it does not read `gh api`. A missing kind is not proof that
+  the session did not push.
+- `git_push` says that the command line had a push. The field `pushes` says what the
+  remote accepted (section "Pushes of the checkout's branch").
+
+`outcome_urls` holds the URLs of pull requests, issues, comments and reviews in the
+command's output:
+
+- Only a `PostToolUse` row carries it, and only when the line has a `gh_` kind. The
+  output of another command is not searched for a row: `gh pr view`, `gh pr list` and
+  `cat` name what the session read. So a URL on a row is a record that the session
+  made or changed.
+- A URL has the form `https://github.com/<owner>/<repository>/pull/<number>` or
+  `.../issues/<number>`, with an optional `#issuecomment-<id>`, `#pullrequestreview-<id>`
+  or `#discussion_r<id>`, and at most 300 characters. A longer path, for example
+  `/pull/12/files`, is not such a URL.
+- One row carries at most 8 URLs, each one time, the first ones of the output.
+- Claude Code gives the output as an object, and the hook reads its `stdout`. Codex gives
+  the output as text. The hook keeps nothing else of the output.
+- `gh pr merge`, `gh pr review` and `gh issue close` print no URL. Their row has the kind
+  only.
+- One line can run a command that makes a record and a command that reads one, for
+  example `gh pr view 5 && gh pr comment 6 -b done`. The row then holds the URLs of
+  both. The hook does not say which command printed a URL.
+- The repository of a URL can be another one than the row's `repository_ref`.
+- `gh pr create` fails when the branch has an open pull request, and names it on the
+  line after `already exists:`. The hook leaves out a URL at the start of the line after
+  a line that ends with `already exists:`. Codex has no event for a failed command and
+  gives no exit code, so this text is the only sign there. A Codex row of a command that
+  failed in another way can still hold a URL that its error names.
+
+The command line and its output are read on this machine and are not sent. The answer
+is saved and withdrawn like the answer for `declared_run_ref`.
+
+The shape of the `Bash` input and output comes from real hook input of Claude Code
+2.1.332 and codex-cli 0.172.0. No real session ran `gh` during development: the output
+texts in the tests are written by hand.
+
+### Tokens of a Codex turn
+
+Codex reports the tokens of each request to the model in the hook event
+`PostModelRequest`. `setup` and `upgrade` register this event for Codex, so a new Codex
+registration has 11 hook entries. A registration of an older release has 10 and keeps
+working until `upgrade`. Claude Code has no such event, and its rows carry no tokens.
+
+With a `true` answer to `accepts_token_usage` in the scope reply, the row that ends a
+Codex turn carries two optional v2 fields:
+
+```json
+{"token_usage": {"input": 78803, "cached_input": 41856, "cache_write_input": 0,
+                 "output": 310, "reasoning_output": 64, "total": 79113},
+ "model_request_count": 3}
+```
+
+- A `PostModelRequest` is never a row. The hook adds its six counts to the sum of its
+  turn in the table `token_sums` of the outbox database, by session, subagent and
+  `turn_id`. The table holds numbers only.
+- A request of a session outside the recording scope is not added, and `doctor` does not
+  count it as a drop: the rows of that session are counted. A request of a session
+  outside a repository is not added either.
+- `Stop` takes the sum of the main thread's requests in that turn. `SubagentStop` takes
+  the sum of that subagent's requests. The two do not overlap: the server adds them.
+- A request to make the context smaller is a request of its turn, and it is in the
+  sum.
+- `model_request_count` is the number of requests in the sum. A request that was
+  cancelled has no counts and is not in it. Each try of a request that Codex sends
+  again is one request.
+- The hook adds from the first request, also before the server accepts the fields. A
+  sum that starts in the middle of a turn is a wrong number. The hook sends the sum only
+  after the answer is `true`, and it removes the sum when the turn ends.
+- A turn that ends without `Stop`, for example after an interrupt, sends no tokens. Its
+  sum leaves the table after six hours. The table keeps the newest 256 sums.
+- A turn that goes on after its `Stop`, because another hook continued it, has the
+  counts up to the first `Stop` only. The second `Stop` has the ID of the first and is
+  dropped as `observation_conflict`.
+- A count is from 0 to 10^12 and `model_request_count` from 1 to 100,000. The hook leaves
+  a request with another value out of the sum, and it leaves both fields out for a sum
+  past one of these limits. The row stays.
+- The Codex names are `input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`,
+  `output_tokens`, `reasoning_output_tokens` and `total_tokens`. The wire names have no
+  `_tokens`.
+
+The answer is saved and withdrawn like the answer for `declared_run_ref`.
+
+The field names come from real hook input of codex-cli 0.172.0, where the
+`input_tokens` of the three requests of one turn added to the `input_tokens` that
+`codex exec --json` reported for the turn. No real session with a subagent was run: the
+`agent_id` of a subagent's request comes from the Codex source.
+
+A Codex that does not know `PostModelRequest` skips its entry: the Codex source reads
+the events of `hooks.json` by name and ignores a name that it does not know. This was
+not checked on an older Codex.
+
 No harness can reach the real `~/.claude` or `~/.codex`. Every test module that
 starts a process calls `isolation.guard()` from `setUpModule`: the caller's `HOME`,
 `CODEX_HOME` and `CLAUDE_CONFIG_DIR` leave the process, and a process whose
@@ -692,7 +1024,10 @@ and release builds run only `/bin/launchctl` on macOS; release builds run the fi
 
 `devdiary setup` registers `hook claude PLAN` (or `hook codex PLAN`). It accepts stock Claude command-hook stdin for SessionStart,
 UserPromptSubmit, PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest, Stop, SubagentStart,
-SubagentStop and SessionEnd, following `src/devdiary/observer_hook.py`. It uses
+SubagentStop and SessionEnd, following `src/devdiary/observer_hook.py`, and for StopFailure,
+PermissionDenied and PostModelSwitch (section "A failed turn, a denied tool call and a
+change of model"), and for Notification and UserPromptExpansion (section "A notification
+and a command that a prompt runs"). It uses
 only the installation's Rust outbox, which the timer's `sync` delivers; it never invokes
 Python, reads a transcript, makes a network call, or reads provider credentials.
 
@@ -755,8 +1090,13 @@ entries and asks before writing them), `devdiary doctor` and `devdiary uninstall
   prompt/tool/child IDs, event-specific model/source/reason/tool name and a local
   observation timestamp survive. The branch, the commit and the checkout key come
   from the checkout's git directory, not from the hook input. From a Claude Code
-  prompt the hook keeps one fact: that its text starts with `<task-notification>`. Actor is always unknown; incoming actor claims,
-  prompts, transcripts, tool arguments/results and extra fields are discarded.
+  prompt the hook keeps one fact: that its text starts with `<task-notification>`. From a
+  tool's input the hook keeps the names of the files that the call names, and sends one
+  only as a path inside the checkout (section "Files that a tool call names"). From a
+  shell command the hook keeps the kinds of the commands it runs, and from the command's
+  output the URLs of pull requests, issues and their comments (section "What a command
+  did on GitHub"). Actor is always unknown; incoming actor claims,
+  prompts, transcripts, the other tool arguments, the rest of a tool result and extra fields are discarded.
   CWD must resolve to the exact consented repository or a descendant; sibling
   worktrees and symlink escapes are excluded, without invoking Git.
 - The dedup tuple matches Python (installation, session, child, event, documented
@@ -765,9 +1105,15 @@ entries and asks before writing them), `devdiary doctor` and `devdiary uninstall
   without delivery IDs get random UUIDs: repeated starts/resumes/ends are not
   collapsed. Stop remains a **turn** observation, not SessionEnd; no completion,
   authorship, human minutes or duration is inferred. No binding support is added.
-- Raw stdin is capped at 16 MiB; fields outside the allowlist (tool input and
-  responses) are skipped without being parsed into memory. A Claude Code prompt is
-  decoded to compare its start, and is not kept. The hook runs its
+- Raw stdin is capped at 16 MiB; fields outside the allowlist are skipped without
+  being parsed into memory. A Claude Code prompt is
+  decoded to compare its start, and is not kept. Of a tool's input, the values of
+  `file_path`, `notebook_path` and `command` are decoded: the first two are file names,
+  and of `command` only the file headers of a Codex patch and the kinds of its shell
+  commands are kept. The other keys of the input are skipped. Of a tool's result, the
+  text is decoded when the result is text, and else the value of `stdout`. The hook
+  searches it for the URLs of the section "What a command did on GitHub" and keeps
+  nothing else of it. The other keys of the result are skipped. The hook runs its
   cheap checks first: parse and event allowlist, plan, registration receipt,
   revocation, repository scope, executable fingerprint, and only then the settings
   re-parse and SQLite. A whole-process 700 ms watchdog covers stdin,

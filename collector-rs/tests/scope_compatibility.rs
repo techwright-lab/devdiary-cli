@@ -69,7 +69,7 @@ fn refresh_over(saved: &str, status: u16, raw: String, want: Want, length: usize
         let request_bytes = socket.read(&mut request).unwrap();
         let sent = String::from_utf8_lossy(&request[..request_bytes]).to_ascii_lowercase();
         assert!(sent.contains(
-            "\r\ndevdiary-scope-keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing\r\n"
+            "\r\ndevdiary-scope-keys: accepts_declared_run_ref, accepts_checkout_state, accepts_prompt_origin, accepts_session_mode, accepts_tool_timing, accepts_pushes, accepts_paths, accepts_outcomes, accepts_token_usage, accepts_events\r\n"
         ));
         if status == 0 {
             return;
@@ -238,12 +238,16 @@ fn scope_compatibility_refuses_version_lists_pairing_refuses() {
         refresh(200, p, INVALID);
     }
 }
-const GATE_KEYS: [&str; 5] = [
+const GATE_KEYS: [&str; 9] = [
     "accepts_declared_run_ref",
     "accepts_checkout_state",
     "accepts_prompt_origin",
     "accepts_session_mode",
     "accepts_tool_timing",
+    "accepts_pushes",
+    "accepts_paths",
+    "accepts_outcomes",
+    "accepts_token_usage",
 ];
 #[test]
 fn scope_compatibility_gate_answer() {
@@ -259,6 +263,32 @@ fn scope_compatibility_gate_answer() {
         p[key] = json!(true);
     }
     refresh(200, p, Applied);
+}
+#[test]
+fn scope_compatibility_events_answer_is_a_list_of_names() {
+    for answer in [
+        json!([]),
+        json!(["StopFailure"]),
+        json!(["StopFailure", "PermissionDenied", "PostModelSwitch"]),
+        json!(["Notification", "UserPromptExpansion"]),
+        json!(["Setup", "AnEventOfALaterServer"]),
+    ] {
+        let mut p = payload();
+        p["accepts_events"] = answer;
+        refresh(200, p, Applied);
+    }
+    for answer in [
+        json!(null),
+        json!(true),
+        json!("StopFailure"),
+        json!({"StopFailure": true}),
+        json!(["StopFailure", true]),
+        json!([["StopFailure"]]),
+    ] {
+        let mut p = payload();
+        p["accepts_events"] = answer;
+        refresh(200, p, INVALID);
+    }
 }
 #[test]
 fn scope_compatibility_gate_answer_must_be_boolean() {

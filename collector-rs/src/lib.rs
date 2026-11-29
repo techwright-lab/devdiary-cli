@@ -14,6 +14,7 @@ pub mod login;
 mod machine;
 pub mod orchestrators;
 mod ordered;
+mod outcomes;
 pub mod outside;
 pub mod pairing;
 pub mod platform;
@@ -217,6 +218,27 @@ pub(crate) fn branch_name(s: &str) -> bool {
         && !s.ends_with('/')
         && !s.ends_with(".lock")
 }
+/// The tools whose input names a file: Claude Code's, and Codex's patch tool.
+pub(crate) fn file_tool(name: &str) -> bool {
+    [
+        "Edit",
+        "MultiEdit",
+        "Write",
+        "Read",
+        "NotebookEdit",
+        "apply_patch",
+    ]
+    .contains(&name)
+}
+/// A file's path from the top of its repository. The server takes any text
+/// without a control character; this build sends printable ASCII only, so the
+/// frozen row stays ASCII.
+pub(crate) fn repository_path(s: &str) -> bool {
+    (1..=1024).contains(&s.len())
+        && s.bytes().all(|b| (b' '..=b'~').contains(&b) && b != b'\\')
+        && !s.starts_with('~')
+        && s.split('/').all(|part| !["", ".", ".."].contains(&part))
+}
 pub(crate) fn declared_run_ref(s: &str) -> bool {
     s.strip_prefix("urn:devdiary:run:").is_some_and(uuid)
 }
@@ -247,7 +269,7 @@ const V1_FIELDS: [&str; 17] = [
     "source",
     "reason",
 ];
-const V2_FIELDS: [&str; 20] = [
+const V2_FIELDS: [&str; 33] = [
     "repository_ref",
     "declared_run_ref",
     "orchestrator",
@@ -268,9 +290,22 @@ const V2_FIELDS: [&str; 20] = [
     "entrypoint",
     "duration_ms",
     "interrupted",
+    "pushes",
+    "stop_error",
+    "from_model",
+    "switch_source",
+    "paths",
+    "notification_type",
+    "expansion_type",
+    "command_name",
+    "command_source",
+    "command_kinds",
+    "outcome_urls",
+    "token_usage",
+    "model_request_count",
 ];
 // Every other wire value is a token.
-const NOT_TOKENS: [&str; 7] = [
+const NOT_TOKENS: [&str; 13] = [
     "schema_version",
     "commits",
     "overlap_count",
@@ -278,8 +313,25 @@ const NOT_TOKENS: [&str; 7] = [
     "session_attended",
     "duration_ms",
     "interrupted",
+    "pushes",
+    "paths",
+    "command_kinds",
+    "outcome_urls",
+    "token_usage",
+    "model_request_count",
 ];
 pub(crate) const MAX_DURATION_MS: u64 = 86_400_000;
+/// The counts of `token_usage`, in the order the outbox keeps them.
+pub(crate) const TOKEN_COUNTS: [&str; 6] = [
+    "input",
+    "cached_input",
+    "cache_write_input",
+    "output",
+    "reasoning_output",
+    "total",
+];
+pub(crate) const MAX_TOKENS: u64 = 1_000_000_000_000;
+pub(crate) const MAX_MODEL_REQUESTS: u64 = 100_000;
 const ORCHESTRATOR_REFS: [&str; 3] = [
     "orchestrator_agent_ref",
     "orchestrator_run_ref",
@@ -369,6 +421,11 @@ pub fn freeze(raw: &[u8], config: &Object) -> Result<Vec<u8>> {
         checked_out(&out)?;
         prompted(&out)?;
         timed(&out)?;
+        pushed(&out)?;
+        ended_or_switched(&out)?;
+        touched(&out)?;
+        acted(&out)?;
+        counted(&out)?;
         if out
             .get("declared_run_ref")
             .is_some_and(|v| !v.as_str().is_some_and(declared_run_ref))
@@ -419,14 +476,7 @@ fn orchestrated(out: &Object) -> Result<()> {
 // SHAs are claimable only from one Bash bracket inside a known repository.
 fn captured(out: &Object) -> Result<()> {
     let fields = ["commits", "overlap_count", "commit_gap"];
-    if fields.iter().any(|k| out.contains_key(*k))
-        && !(matches!(
-            out.get("event").and_then(Value::as_str),
-            Some("PostToolUse" | "PostToolUseFailure")
-        ) && out.get("tool_name") == Some(&json!("Bash"))
-            && out.contains_key("tool_use_id")
-            && out.contains_key("repository_ref"))
-    {
+    if fields.iter().any(|k| out.contains_key(*k)) && !closes_bracket(out) {
         return Err("invalid_commits".into());
     }
     if out.contains_key("commits") && !out.contains_key("overlap_count") {
@@ -453,6 +503,152 @@ fn captured(out: &Object) -> Result<()> {
     Ok(())
 }
 
+// A turn that an error ended names the error. A change of model names the
+// model before it and what made the change. A notification names its kind,
+// and an expanded prompt names the command that it ran.
+fn ended_or_switched(out: &Object) -> Result<()> {
+    let event = out.get("event").and_then(Value::as_str);
+    let switched = ["from_model", "switch_source"];
+    let expanded = ["expansion_type", "command_name", "command_source"];
+    if (out.contains_key("stop_error") && event != Some("StopFailure"))
+        || (switched.iter().any(|field| out.contains_key(*field))
+            && event != Some("PostModelSwitch"))
+        || (out.contains_key("notification_type") && event != Some("Notification"))
+        || (expanded.iter().any(|field| out.contains_key(*field))
+            && event != Some("UserPromptExpansion"))
+    {
+        return Err("invalid_event_facts".into());
+    }
+    Ok(())
+}
+
+// A file's path is claimable only from the row that closes a file tool's call
+// inside a known repository.
+fn touched(out: &Object) -> Result<()> {
+    let Some(paths) = out.get("paths") else {
+        return Ok(());
+    };
+    let closes = matches!(
+        out.get("event").and_then(Value::as_str),
+        Some("PostToolUse" | "PostToolUseFailure")
+    ) && out
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .is_some_and(file_tool)
+        && out.contains_key("repository_ref");
+    let valid = paths.as_array().is_some_and(|paths| {
+        (1..=8).contains(&paths.len())
+            && paths.iter().enumerate().all(|(at, path)| {
+                path.as_str().is_some_and(repository_path) && !paths[..at].contains(path)
+            })
+    });
+    if !closes || !valid {
+        return Err("invalid_paths".into());
+    }
+    Ok(())
+}
+
+// The kind of a command is claimable from the row that closes its Bash call.
+// A URL is claimable only where the command ran to its end, and only beside a
+// kind that makes or changes a pull request or an issue.
+fn acted(out: &Object) -> Result<()> {
+    let (kinds, urls) = (out.get("command_kinds"), out.get("outcome_urls"));
+    if kinds.is_none() && urls.is_none() {
+        return Ok(());
+    }
+    let event = out.get("event").and_then(Value::as_str);
+    let closes = matches!(event, Some("PostToolUse" | "PostToolUseFailure"))
+        && out.get("tool_name") == Some(&json!("Bash"));
+    let listed = |list: &Value, rule: fn(&str) -> bool| {
+        list.as_array().is_some_and(|list| {
+            (1..=8).contains(&list.len())
+                && list.iter().enumerate().all(|(at, entry)| {
+                    entry.as_str().is_some_and(rule) && !list[..at].contains(entry)
+                })
+        })
+    };
+    let named = kinds.is_some_and(|kinds| listed(kinds, |kind| outcomes::KINDS.contains(&kind)));
+    let acts = kinds.and_then(Value::as_array).is_some_and(|kinds| {
+        kinds
+            .iter()
+            .filter_map(Value::as_str)
+            .any(outcomes::acts_on_github)
+    });
+    let linked = urls.is_none_or(|urls| {
+        acts && event == Some("PostToolUse") && listed(urls, outcomes::outcome_url)
+    });
+    if !closes || !named || !linked {
+        return Err("invalid_outcomes".into());
+    }
+    Ok(())
+}
+
+// The tokens of a turn are claimable only from the row that ends the turn of
+// a Codex session or of one of its subagents, with the number of model
+// requests that the counts are the sum of.
+fn counted(out: &Object) -> Result<()> {
+    let (usage, requests) = (out.get("token_usage"), out.get("model_request_count"));
+    if usage.is_none() && requests.is_none() {
+        return Ok(());
+    }
+    let ends = matches!(
+        out.get("event").and_then(Value::as_str),
+        Some("Stop" | "SubagentStop")
+    ) && out.get("runtime") == Some(&json!("codex"));
+    let summed = usage.and_then(Value::as_object).is_some_and(|usage| {
+        usage.len() == TOKEN_COUNTS.len()
+            && TOKEN_COUNTS.iter().all(|count| {
+                usage
+                    .get(*count)
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n <= MAX_TOKENS)
+            })
+    });
+    let requested = requests
+        .and_then(Value::as_u64)
+        .is_some_and(|n| (1..=MAX_MODEL_REQUESTS).contains(&n));
+    if !ends || !summed || !requested {
+        return Err("invalid_token_usage".into());
+    }
+    Ok(())
+}
+
+fn closes_bracket(out: &Object) -> bool {
+    matches!(
+        out.get("event").and_then(Value::as_str),
+        Some("PostToolUse" | "PostToolUseFailure")
+    ) && out.get("tool_name") == Some(&json!("Bash"))
+        && out.contains_key("tool_use_id")
+        && out.contains_key("repository_ref")
+}
+
+// A push is claimable where a commit is: from one Bash bracket inside a known
+// repository. Each one names a remote branch and the commit it moved to.
+fn pushed(out: &Object) -> Result<()> {
+    let Some(pushes) = out.get("pushes") else {
+        return Ok(());
+    };
+    let named = |push: &Value| {
+        push.as_object().is_some_and(|push| {
+            let text = |key| push.get(key).and_then(Value::as_str);
+            push.len() == 2
+                && text("branch").is_some_and(branch_name)
+                && text("sha").is_some_and(is_sha)
+        })
+    };
+    let valid = pushes.as_array().is_some_and(|pushes| {
+        (1..=8).contains(&pushes.len())
+            && pushes
+                .iter()
+                .enumerate()
+                .all(|(at, push)| named(push) && !pushes[..at].contains(push))
+    });
+    if !valid || !closes_bracket(out) {
+        return Err("invalid_pushes".into());
+    }
+    Ok(())
+}
+
 // A hint about the whole session rides on any row. A tool's own time rides
 // only on the row that closes its call.
 fn timed(out: &Object) -> Result<()> {
@@ -472,7 +668,7 @@ fn timed(out: &Object) -> Result<()> {
 
 // A row outside a repository holds the event, the time and the tool name: that
 // is what the person agreed to. None of these facts rides on it.
-const REPOSITORY_FACTS: [&str; 8] = [
+const REPOSITORY_FACTS: [&str; 19] = [
     "prompt_origin",
     "prompt_repeat",
     "permission_mode",
@@ -481,6 +677,17 @@ const REPOSITORY_FACTS: [&str; 8] = [
     "entrypoint",
     "duration_ms",
     "interrupted",
+    "stop_error",
+    "from_model",
+    "switch_source",
+    "notification_type",
+    "expansion_type",
+    "command_name",
+    "command_source",
+    "command_kinds",
+    "outcome_urls",
+    "token_usage",
+    "model_request_count",
 ];
 fn in_repository(out: &Object) -> Result<()> {
     if !out.contains_key("repository_ref")
@@ -521,7 +728,7 @@ fn checked_out(out: &Object) -> Result<()> {
     }
     let boundary = matches!(
         out.get("event").and_then(Value::as_str),
-        Some("SessionStart" | "UserPromptSubmit" | "Stop" | "SessionEnd")
+        Some("SessionStart" | "UserPromptSubmit" | "Stop" | "StopFailure" | "SessionEnd")
     );
     let valid = rules.iter().all(|(field, rule)| {
         out.get(*field)

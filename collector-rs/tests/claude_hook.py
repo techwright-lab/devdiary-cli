@@ -81,6 +81,9 @@ GATES = {
     "served_prompt_facts": "accepts_prompt_origin",
     "served_session_mode": "accepts_session_mode",
     "served_tool_timing": "accepts_tool_timing",
+    "served_pushes": "accepts_pushes",
+    "served_paths": "accepts_paths",
+    "served_outcomes": "accepts_outcomes",
 }
 
 
@@ -101,6 +104,7 @@ class InstallationFixture:
         self.served_orchestrators = None
         for served in GATES:
             setattr(self, served, None)
+        self.served_events = None
         self.served_versions = [1, 2]
         owner = self
 
@@ -135,6 +139,8 @@ class InstallationFixture:
                     answer = getattr(owner, served)
                     if answer is not None and key in named:
                         reply[key] = answer
+                if owner.served_events is not None and "accepts_events" in named:
+                    reply["accepts_events"] = owner.served_events
                 self.reply(200, reply)
 
             def do_POST(self):
@@ -1743,6 +1749,701 @@ class ToolTimingHookTest(InstallationFixture, unittest.TestCase):
         self.assertEqual(self.timing(), [{}])
 
 
+class PathsHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self):
+        self.served_paths = True
+        self.connect()
+        self.sync()
+
+    def touch(self, tool, tool_input, cwd=None, number=1, event="PostToolUse"):
+        self.hook(
+            cwd or self.main,
+            tool_use_id=f"tool-{number}",
+            event=event,
+            tool=tool,
+            fields={"tool_input": tool_input},
+        )
+
+    def paths(self):
+        return [row.get("paths") for row in self.rows()]
+
+    def test_a_file_tool_s_row_names_its_file_from_the_top_of_the_checkout(self):
+        self.accepted()
+        file = str(self.main / "src/app.py")
+        edit = {"file_path": file, "old_string": "PRIVATE_SENTINEL"}
+        for number, tool in enumerate(("Edit", "MultiEdit", "Write", "Read")):
+            self.touch(tool, edit, number=number)
+        notebook = {"notebook_path": str(self.main / "n.ipynb"), "new_source": "x"}
+        self.touch("NotebookEdit", notebook, number=8)
+        self.touch("Read", edit, number=9, event="PostToolUseFailure")
+        self.assertEqual(
+            self.paths(), [["src/app.py"]] * 4 + [["n.ipynb"], ["src/app.py"]]
+        )
+        self.assertEqual(self.drops(), {})
+
+    def test_only_the_row_that_closes_a_file_tool_s_call_names_a_file(self):
+        self.accepted()
+        edit = {"file_path": str(self.main / "src/app.py")}
+        self.touch("Edit", edit, number=1, event="PreToolUse")
+        self.touch("Bash", {"command": f"cat {self.main / 'src/app.py'}"}, number=2)
+        self.touch("Grep", {"pattern": "x", "path": str(self.main / "src")}, number=3)
+        self.touch("Bash", edit, number=4)
+        self.assertEqual(self.paths(), [None] * 4)
+
+    def test_a_file_outside_the_checkout_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        other = self.repo("other", "git@github.com:acme/other.git")
+        for number, file in enumerate(
+            (
+                "/etc/hosts",
+                other / "src/app.py",
+                self.main / "../other/src/app.py",
+                self.main,
+                self.root / "main-2/app.py",
+            )
+        ):
+            self.touch("Read", {"file_path": str(file)}, number=number)
+        self.assertEqual(self.paths(), [None] * 5)
+        self.assertEqual(self.drops(), {})
+
+    def test_a_name_from_the_folder_of_the_session_is_named_from_the_top(self):
+        self.accepted()
+        (self.main / "src").mkdir()
+        (self.main / "docs").mkdir()
+        self.touch("Edit", {"file_path": "app.py"}, cwd=self.main / "src", number=1)
+        self.touch(
+            "Edit", {"file_path": "../docs/a.md"}, cwd=self.main / "src", number=2
+        )
+        self.assertEqual(self.paths(), [["src/app.py"], ["docs/a.md"]])
+
+    def test_a_linked_worktree_names_a_file_from_its_own_top(self):
+        self.accepted()
+        tree = self.root / "tree"
+        git("-C", self.main, "worktree", "add", "-q", "-b", "side", tree)
+        self.touch("Write", {"file_path": str(tree / "src/app.py")}, cwd=tree, number=1)
+        self.touch(
+            "Write", {"file_path": str(self.main / "src/app.py")}, cwd=tree, number=2
+        )
+        self.assertEqual(self.paths(), [["src/app.py"], None])
+
+    def test_a_name_the_wire_refuses_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        for number, name in enumerate(
+            ("na\u00efve.py", "a\\b.py", "a\nb.py", "x" * 1025)
+        ):
+            self.touch("Edit", {"file_path": str(self.main / name)}, number=number)
+        self.touch("Edit", {"file_path": str(self.main / "a file (1).py")}, number=9)
+        self.assertEqual(self.paths(), [None] * 4 + [["a file (1).py"]])
+        self.assertEqual(self.drops(), {})
+
+    def test_a_patch_names_each_file_of_its_headers_once(self):
+        self.accepted()
+        patch = (
+            "*** Begin Patch\n*** Update File: src/app.py\n@@\n-PRIVATE_SENTINEL\n"
+            "+PRIVATE_SENTINEL\n*** Add File: docs/new.md\n+PRIVATE_SENTINEL\n"
+            f"*** Update File: {self.main / 'src/app.py'}\n*** Delete File: /etc/hosts\n"
+            "*** Update File: old.py\n*** Move to: new.py\n*** End Patch\n"
+        )
+        self.touch("apply_patch", {"command": patch})
+        self.assertEqual(
+            self.paths(), [["src/app.py", "docs/new.md", "old.py", "new.py"]]
+        )
+
+    def test_no_other_text_of_the_input_reaches_the_outbox_or_the_wire(self):
+        self.accepted()
+        edit = {
+            "file_path": str(self.main / "src/app.py"),
+            "old_string": "PRIVATE_SENTINEL",
+            "new_string": "PRIVATE_SENTINEL",
+            "content": "PRIVATE_SENTINEL",
+        }
+        self.touch("Edit", edit)
+        self.sync()
+        stored = (self.outbox / "collector-rust-v1.sqlite3").read_bytes()
+        (sent,) = self.received
+        for raw in (stored, sent):
+            self.assertNotIn(b"PRIVATE_SENTINEL", raw)
+            self.assertNotIn(str(self.main).encode(), raw)
+        self.assertEqual(json.loads(sent)["paths"], ["src/app.py"])
+
+    def test_no_row_names_a_file_until_a_refresh_says_true(self):
+        self.connect()
+        edit = {"file_path": str(self.main / "src/app.py")}
+        self.touch("Edit", edit, number=1)
+        self.assertEqual(self.paths(), [None])
+        self.served_paths = False
+        self.sync()
+        self.touch("Edit", edit, number=2)
+        self.assertEqual(self.paths(), [None])
+        self.assertEqual([b"paths" in raw for raw in self.received], [False])
+
+
+NEW_EVENTS = ("StopFailure", "PermissionDenied", "PostModelSwitch")
+EVENT_FIELDS = {"stop_error", "model", "from_model", "switch_source"}
+LATER_EVENTS = ("Notification", "UserPromptExpansion")
+LATER_FIELDS = {"notification_type", "expansion_type", "command_name", "command_source"}
+
+
+class NewEventsHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self, events=NEW_EVENTS):
+        self.served_events = list(events)
+        self.connect()
+        self.sync()
+
+    def fire(self, event, number=1, **fields):
+        self.hook(self.main, tool_use_id=f"tool-{number}", event=event, fields=fields)
+
+    def fire_each(self):
+        self.fire("StopFailure", prompt_id="prompt-1", error="rate_limit")
+        self.fire("PermissionDenied", prompt_id="prompt-1")
+        self.fire(
+            "PostModelSwitch",
+            from_model="claude-sonnet-5-5",
+            to_model="claude-opus-5-5",
+            source="user",
+        )
+
+    def facts(self):
+        return [
+            (row["event"], {f: row[f] for f in EVENT_FIELDS if f in row})
+            for row in self.rows()
+        ]
+
+    def test_a_new_event_is_no_row_and_no_drop_until_the_reply_names_it(self):
+        self.connect()
+        self.fire_each()
+        self.served_events = []
+        self.sync()
+        self.fire_each()
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.drops(), {})
+
+    def test_each_named_event_is_a_row_with_its_facts(self):
+        self.accepted()
+        self.fire_each()
+        self.assertEqual(
+            self.facts(),
+            [
+                ("StopFailure", {"stop_error": "rate_limit"}),
+                ("PermissionDenied", {}),
+                (
+                    "PostModelSwitch",
+                    {
+                        "model": "claude-opus-5-5",
+                        "from_model": "claude-sonnet-5-5",
+                        "switch_source": "user",
+                    },
+                ),
+            ],
+        )
+        failed, denied, _ = self.rows()
+        self.assertEqual(failed["prompt_id"], "prompt-1")
+        self.assertEqual(
+            (denied["tool_name"], denied["tool_use_id"]), ("Bash", "tool-1")
+        )
+        self.assertEqual(self.drops(), {})
+
+    def test_only_the_named_events_are_rows(self):
+        self.accepted(["PostModelSwitch", "Setup", "AnEventOfALaterServer"])
+        self.fire_each()
+        self.assertEqual([event for event, _ in self.facts()], ["PostModelSwitch"])
+        self.assertEqual(self.drops(), {})
+
+    def test_a_value_the_wire_refuses_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        self.fire("StopFailure", prompt_id="prompt-1", error="rate limit")
+        self.fire("StopFailure", prompt_id="prompt-2", error=429)
+        self.fire(
+            "PostModelSwitch",
+            from_model="claude-fable-5-2[1m]",
+            to_model="claude-opus-5-5",
+            source=["user"],
+        )
+        self.assertEqual(
+            self.facts(),
+            [
+                ("StopFailure", {}),
+                ("StopFailure", {}),
+                ("PostModelSwitch", {"model": "claude-opus-5-5"}),
+            ],
+        )
+        self.assertEqual(self.drops(), {})
+
+    def test_other_events_carry_none_of_the_new_facts(self):
+        self.accepted()
+        fields = {"error": "rate_limit", "from_model": "a", "to_model": "b"}
+        for number, event in enumerate(EVENTS):
+            self.hook(
+                self.main, tool_use_id=f"tool-{number}", event=event, fields=fields
+            )
+        rows = self.rows()
+        self.assertEqual(len(rows), len(EVENTS))
+        for row in rows:
+            self.assertEqual(EVENT_FIELDS & row.keys(), set(), row["event"])
+
+    def test_a_second_failure_of_one_turn_is_a_conflict_and_not_a_second_row(self):
+        self.accepted()
+        for _ in range(2):
+            self.fire("StopFailure", prompt_id="prompt-1", error="server_error")
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(self.drops(), {"observation_conflict": 1})
+
+    def test_a_failed_turn_leaves_no_bracket_open_even_before_the_reply_names_it(
+        self,
+    ):
+        self.connect()
+        self.hook(self.main, tool_use_id="running", event="PreToolUse")
+        self.fire("StopFailure", prompt_id="prompt-1", error="server_error")
+        with sqlite3.connect(self.outbox / "collector-rust-v1.sqlite3") as db:
+            marks = db.execute("SELECT closed_at IS NOT NULL FROM bracket_marks")
+            self.assertEqual(marks.fetchall(), [(1,)])
+        self.assertEqual([row["event"] for row in self.rows()], ["PreToolUse"])
+
+    def test_a_failed_turn_names_the_checkout_once_the_scope_accepts_both(self):
+        self.served_checkout_state = True
+        self.accepted()
+        self.fire("StopFailure", prompt_id="prompt-1", error="rate_limit")
+        (row,) = self.rows()
+        self.assertEqual(
+            row["branch"], git("-C", self.main, "branch", "--show-current")
+        )
+        self.assertEqual(row["head_sha"], git("-C", self.main, "rev-parse", "HEAD"))
+
+    def test_the_wire_carries_the_events_until_a_reply_leaves_the_list_out(self):
+        self.accepted()
+        self.fire_each()
+        self.sync()
+        self.assertEqual(
+            [json.loads(raw)["event"] for raw in self.received], list(NEW_EVENTS)
+        )
+        self.served_events = None
+        self.sync()
+        self.fire("StopFailure", prompt_id="prompt-2", error="rate_limit")
+        self.assertEqual(self.rows(), [])
+
+
+class LaterEventsHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self, events=LATER_EVENTS):
+        self.served_events = list(events)
+        self.connect()
+        self.sync()
+
+    def fire(self, event, **fields):
+        fields.setdefault("prompt_id", "prompt-1")
+        self.hook(self.main, event=event, fields=fields)
+
+    def fire_each(self):
+        self.fire("Notification", notification_type="idle_prompt", message="Waiting")
+        self.fire(
+            "UserPromptExpansion",
+            expansion_type="slash_command",
+            command_name="review",
+            command_args="the private part",
+            command_source="plugin",
+            prompt="/review the private part",
+        )
+
+    def facts(self):
+        return [
+            (row["event"], {f: row[f] for f in LATER_FIELDS if f in row})
+            for row in self.rows()
+        ]
+
+    def test_neither_event_is_a_row_or_a_drop_until_the_reply_names_it(self):
+        self.served_events = list(NEW_EVENTS)
+        self.connect()
+        self.sync()
+        self.fire_each()
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.drops(), {})
+
+    def test_a_notification_names_its_kind_and_an_expansion_its_command(self):
+        self.accepted()
+        self.fire_each()
+        self.assertEqual(
+            self.facts(),
+            [
+                ("Notification", {"notification_type": "idle_prompt"}),
+                (
+                    "UserPromptExpansion",
+                    {
+                        "expansion_type": "slash_command",
+                        "command_name": "review",
+                        "command_source": "plugin",
+                    },
+                ),
+            ],
+        )
+        for row in self.rows():
+            self.assertEqual(row["prompt_id"], "prompt-1")
+            self.assertNotIn("tool_name", row)
+        self.assertEqual(self.drops(), {})
+
+    def test_no_text_of_the_notification_or_of_the_command_is_kept(self):
+        self.accepted()
+        self.fire_each()
+        self.sync()
+        sent = b"".join(self.received)
+        for text in (b"Waiting", b"private", b"command_args", b"message"):
+            self.assertNotIn(text, sent)
+        self.assertEqual(len(self.received), 2)
+
+    def test_two_events_of_one_kind_in_one_turn_are_two_rows(self):
+        self.accepted()
+        for _ in range(2):
+            self.fire_each()
+        self.assertEqual([row["event"] for row in self.rows()], list(LATER_EVENTS) * 2)
+        self.assertEqual(self.drops(), {})
+
+    def test_a_value_the_wire_refuses_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        self.fire("Notification", notification_type="needs input")
+        self.fire(
+            "UserPromptExpansion",
+            expansion_type="mcp_prompt",
+            command_name="server:write a plan",
+            command_source=["plugin"],
+        )
+        self.assertEqual(
+            self.facts(),
+            [
+                ("Notification", {}),
+                ("UserPromptExpansion", {"expansion_type": "mcp_prompt"}),
+            ],
+        )
+        self.assertEqual(self.drops(), {})
+
+    def test_other_events_carry_none_of_these_facts(self):
+        self.served_events = list(NEW_EVENTS + LATER_EVENTS)
+        self.connect()
+        self.sync()
+        fields = {"notification_type": "idle_prompt", "command_name": "review"}
+        for number, event in enumerate((*EVENTS, *NEW_EVENTS)):
+            self.hook(
+                self.main, tool_use_id=f"tool-{number}", event=event, fields=fields
+            )
+        rows = self.rows()
+        self.assertEqual(len(rows), len(EVENTS) + len(NEW_EVENTS))
+        for row in rows:
+            self.assertEqual(LATER_FIELDS & row.keys(), set(), row["event"])
+
+    def test_neither_event_ends_a_turn_s_open_bracket(self):
+        self.accepted()
+        self.hook(self.main, tool_use_id="running", event="PreToolUse")
+        self.fire_each()
+        with sqlite3.connect(self.outbox / "collector-rust-v1.sqlite3") as db:
+            marks = db.execute("SELECT closed_at IS NULL FROM bracket_marks")
+            self.assertEqual(marks.fetchall(), [(1,)])
+
+
+PULL = "https://github.com/acme/project/pull/12"
+CREATED = f"Creating pull request for topic into main in acme/project\n\n{PULL}\n"
+
+
+class OutcomesHookTest(InstallationFixture, unittest.TestCase):
+    def accepted(self):
+        self.served_outcomes = True
+        self.connect()
+        self.sync()
+
+    def ran(self, command, stdout="", number=1, event="PostToolUse", tool="Bash"):
+        self.hook(
+            self.main,
+            tool_use_id=f"tool-{number}",
+            event=event,
+            tool=tool,
+            fields={
+                "tool_input": {"command": command, "description": "PRIVATE_SENTINEL"},
+                "tool_response": {
+                    "stdout": stdout,
+                    "stderr": f"PRIVATE_SENTINEL {PULL}0",
+                    "interrupted": False,
+                },
+            },
+        )
+
+    def facts(self):
+        return [
+            (row.get("command_kinds"), row.get("outcome_urls")) for row in self.rows()
+        ]
+
+    def test_a_command_that_makes_a_record_names_its_kind_and_the_record(self):
+        self.accepted()
+        self.ran("gh pr create --fill", CREATED)
+        self.assertEqual(self.facts(), [(["gh_pr_create"], [PULL])])
+        self.assertEqual(self.drops(), {})
+
+    def test_neither_fact_is_sent_until_the_scope_accepts_them(self):
+        self.connect()
+        self.ran("gh pr create --fill", CREATED)
+        self.assertEqual(self.facts(), [(None, None)])
+        self.served_outcomes = False
+        self.sync()
+        self.ran("gh pr create --fill", CREATED, number=2)
+        self.assertEqual(self.facts(), [(None, None)])
+        self.assertEqual([b"command_kinds" in raw for raw in self.received], [False])
+        self.assertEqual(self.drops(), {})
+
+    def test_a_command_that_reads_names_no_kind_and_no_record(self):
+        self.accepted()
+        for number, command in enumerate(
+            ("gh pr view 12", "gh pr list", f"echo {PULL}", "git log", "cat notes.md")
+        ):
+            self.ran(command, f"url: {PULL}\n", number=number)
+        self.assertEqual(self.facts(), [(None, None)] * 5)
+
+    def test_a_push_names_its_kind_and_no_record(self):
+        self.accepted()
+        self.ran("git push -u origin HEAD", f"remote: {PULL}\n")
+        self.assertEqual(self.facts(), [(["git_push"], None)])
+
+    def test_a_failed_command_names_its_kind_and_no_record(self):
+        self.accepted()
+        self.ran("gh pr create --fill", CREATED, event="PostToolUseFailure")
+        self.assertEqual(self.facts(), [(["gh_pr_create"], None)])
+
+    def test_only_the_row_that_closes_a_shell_call_carries_the_facts(self):
+        self.accepted()
+        self.ran("gh pr create --fill", CREATED, number=1, event="PreToolUse")
+        self.ran("gh pr create --fill", CREATED, number=2, tool="Read")
+        self.ran("gh pr create --fill", CREATED, number=3, event="Stop")
+        self.assertEqual(self.facts(), [(None, None)] * 3)
+        self.assertEqual(self.drops(), {})
+
+    def test_each_command_of_a_line_names_its_kind_once(self):
+        self.accepted()
+        comment = f"{PULL}#issuecomment-99"
+        self.ran(
+            "git push && gh pr comment 12 -b done; git push; gh issue close 5",
+            f"{comment}\n{comment}\n",
+        )
+        self.assertEqual(
+            self.facts(),
+            [(["git_push", "gh_pr_comment", "gh_issue_close"], [comment])],
+        )
+
+    def test_the_text_of_a_command_is_not_a_command(self):
+        self.accepted()
+        body = "Notes\n\n- run git push\n- gh issue close 5\n"
+        self.ran(
+            f"gh pr create --title t --body \"$(cat <<'EOF'\n{body}EOF\n)\"", CREATED
+        )
+        self.ran("echo 'gh pr merge 12' && git commit -m \"git push\"", number=2)
+        self.assertEqual(self.facts(), [(["gh_pr_create"], [PULL]), (None, None)])
+
+    def test_a_url_that_names_no_record_is_left_out_and_the_row_stays(self):
+        self.accepted()
+        output = (
+            f"{PULL}/files\nhttps://github.com/acme/project/pull/new/topic\n"
+            "https://example.com/acme/project/pull/3\n"
+        )
+        self.ran("gh pr create --fill", output)
+        self.assertEqual(self.facts(), [(["gh_pr_create"], None)])
+        self.assertEqual(self.drops(), {})
+
+    def test_a_row_carries_at_most_eight_records(self):
+        self.accepted()
+        output = "".join(
+            f"https://github.com/acme/project/issues/{n}\n" for n in range(1, 12)
+        )
+        self.ran("gh issue create -t a -b b", output)
+        ((_, urls),) = self.facts()
+        self.assertEqual(
+            urls, [f"https://github.com/acme/project/issues/{n}" for n in range(1, 9)]
+        )
+
+    def test_output_as_text_is_read_like_standard_output(self):
+        self.accepted()
+        self.hook(
+            self.main,
+            fields={
+                "tool_input": {"command": "gh issue comment 5 -b hi"},
+                "tool_response": f"{PULL}#issuecomment-7\n",
+            },
+        )
+        self.assertEqual(
+            self.facts(), [(["gh_issue_comment"], [f"{PULL}#issuecomment-7"])]
+        )
+
+    def test_a_pull_request_that_already_exists_is_not_a_record_the_command_made(self):
+        self.accepted()
+        refused = (
+            'a pull request for branch "topic" into branch "main" already exists:\n'
+            f"{PULL}\n"
+        )
+        # Codex gives the output as text, with no exit code.
+        self.hook(
+            self.main,
+            fields={
+                "tool_input": {"command": "gh pr create --fill"},
+                "tool_response": refused,
+            },
+        )
+        self.assertEqual(self.facts(), [(["gh_pr_create"], None)])
+
+    def test_nothing_else_of_the_command_or_of_its_output_is_sent(self):
+        self.accepted()
+        self.ran("SECRET=PRIVATE_SENTINEL gh pr create -t PRIVATE_SENTINEL", CREATED)
+        self.sync()
+        (sent,) = self.received
+        self.assertNotIn(b"PRIVATE_SENTINEL", sent)
+        self.assertNotIn(b"Creating", sent)
+        self.assertNotIn(f"{PULL}0".encode(), sent)
+        self.assertEqual(json.loads(sent)["outcome_urls"], [PULL])
+
+    def test_the_wire_carries_the_facts_until_the_scope_stops_accepting_them(self):
+        self.accepted()
+        self.ran("gh pr create --fill", CREATED)
+        self.sync()
+        self.served_outcomes = False
+        self.sync()
+        self.ran("gh pr create --fill", CREATED, number=2)
+        self.assertEqual(self.facts(), [(None, None)])
+        self.assertEqual([b"outcome_urls" in raw for raw in self.received], [True])
+
+
+class PushesHookTest(InstallationFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        # The fetch URL names the GitHub repository; a push goes to a local one.
+        self.remote = self.root / "remote.git"
+        git("init", "-q", "--bare", self.remote)
+        git("-C", self.main, "config", "remote.origin.pushurl", self.remote)
+        self.branch = git("-C", self.main, "branch", "--show-current")
+
+    def accepted(self):
+        self.served_pushes = True
+        self.connect()
+        self.sync()
+
+    def call(self, cwd, tool_use_id, action, **hook):
+        self.hook(cwd, tool_use_id, event="PreToolUse", **hook)
+        action()
+        self.hook(cwd, tool_use_id, **hook)
+        return self.rows()[-1]
+
+    def push(self, cwd=None, target="HEAD"):
+        git("-C", cwd or self.main, "push", "-q", "-u", "origin", target)
+
+    def head(self, cwd=None):
+        return git("-C", cwd or self.main, "rev-parse", "HEAD")
+
+    def age(self, branch):
+        # A reflog has no finer time than a second, so a test moves a push back.
+        log = self.main / ".git/logs/refs/remotes/origin" / branch
+        older = re.sub(
+            rb" (\d+) ([+-]\d{4})\t",
+            lambda m: b" %d %s\t" % (int(m[1]) - 5, m[2]),
+            log.read_bytes(),
+        )
+        self.assertNotEqual(older, log.read_bytes())
+        log.write_bytes(older)
+
+    def test_a_push_of_the_checkout_s_branch_rides_on_the_row_that_closes_the_call(
+        self,
+    ):
+        self.accepted()
+        row = self.call(self.main, "push", self.push)
+        self.assertEqual(row["pushes"], [{"branch": self.branch, "sha": self.head()}])
+        opened, closed = self.rows()
+        self.assertNotIn("pushes", opened)
+        self.assertNotIn("commits", closed)
+        self.assertEqual(self.drops(), {})
+
+    def test_a_commit_and_its_push_in_one_call_ride_together(self):
+        self.accepted()
+
+        def both():
+            git("-C", self.main, "commit", "-q", "--allow-empty", "-m", "next")
+            self.push()
+
+        row = self.call(self.main, "both", both)
+        head = self.head()
+        self.assertEqual(row["commits"], [head])
+        self.assertEqual(row["pushes"], [{"branch": self.branch, "sha": head}])
+
+    def test_a_push_to_another_name_is_found_by_the_saved_upstream(self):
+        self.accepted()
+        git("-C", self.main, "checkout", "-q", "-b", "local/topic")
+        row = self.call(self.main, "push", lambda: self.push(target="HEAD:feat/login"))
+        self.assertEqual(row["pushes"], [{"branch": "feat/login", "sha": self.head()}])
+
+    def test_a_push_of_the_branch_this_one_started_from_is_not_this_call_s_push(
+        self,
+    ):
+        # `git worktree add -b side origin/<branch>` saves that branch as the
+        # upstream of `side`. Its own checkout pushes it during this call.
+        self.accepted()
+        self.push()
+        self.age(self.branch)
+        tree = self.root / "tree"
+        start = f"origin/{self.branch}"
+        git("-C", self.main, "worktree", "add", "-q", "-b", "side", tree, start)
+        git("-C", tree, "commit", "-q", "--allow-empty", "-m", "side work")
+
+        def elsewhere():
+            git("-C", self.main, "commit", "-q", "--allow-empty", "-m", "next")
+            self.push()
+
+        row = self.call(tree, "side-call", elsewhere)
+        pushed = git("-C", tree, "rev-parse", f"origin/{self.branch}")
+        self.assertEqual(pushed, self.head())
+        self.assertNotEqual(pushed, self.head(tree))
+        self.assertNotIn("pushes", row)
+
+    def test_a_push_from_before_the_call_is_not_this_call_s_push(self):
+        self.accepted()
+        self.push()
+        self.age(self.branch)
+        row = self.call(self.main, "later", lambda: None)
+        self.assertNotIn("pushes", row)
+
+    def test_another_checkout_s_push_is_not_this_call_s_push(self):
+        self.accepted()
+        tree = self.root / "tree"
+        git("-C", self.main, "worktree", "add", "-q", "-b", "side", tree)
+        row = self.call(self.main, "main-call", lambda: self.push(tree))
+        self.assertNotIn("pushes", row)
+        self.age("side")
+        row = self.call(tree, "side-call", lambda: self.push(tree, "HEAD:side-2"))
+        self.assertEqual(
+            row["pushes"],
+            [{"branch": "side-2", "sha": self.head(tree)}],
+        )
+
+    def test_a_call_of_another_tool_carries_no_push(self):
+        self.accepted()
+        row = self.call(self.main, "edit", self.push, tool="Edit")
+        self.assertNotIn("pushes", row)
+
+    def test_a_branch_name_the_wire_refuses_sends_no_push_and_the_row_stays(self):
+        self.accepted()
+        git("-C", self.main, "checkout", "-q", "-b", "fix/#12")
+        row = self.call(self.main, "push", self.push)
+        self.assertNotIn("pushes", row)
+        self.assertEqual(self.drops(), {})
+
+    def test_the_wire_carries_the_push(self):
+        self.accepted()
+        self.call(self.main, "push", self.push)
+        self.sync()
+        sent = [json.loads(raw) for raw in self.received]
+        self.assertEqual(
+            [row.get("pushes") for row in sent],
+            [None, [{"branch": self.branch, "sha": self.head()}]],
+        )
+
+    def test_no_row_carries_a_push_until_a_refresh_says_true(self):
+        self.connect()
+        row = self.call(self.main, "first", self.push)
+        self.assertNotIn("pushes", row)
+        self.served_pushes = False
+        self.sync()
+        git("-C", self.main, "commit", "-q", "--allow-empty", "-m", "next")
+        row = self.call(self.main, "second", self.push)
+        self.assertNotIn("pushes", row)
+
+
 PROMPT_FIELDS = {"prompt_origin", "prompt_repeat"}
 REPORT = "<task-notification>\n<task-id>PRIVATE_SENTINEL</task-id>"
 
@@ -2173,6 +2874,38 @@ class OutsideReposHookTest(InstallationFixture, unittest.TestCase):
                 row.keys() - {"prompt_id", "tool_use_id", "tool_name"}, PLAIN_ROW
             )
         self.assertEqual(self.drops(), {"observation_conflict": 1})
+
+    def test_a_later_event_or_command_outside_a_repository_adds_no_fact(self):
+        for served in GATES:
+            setattr(self, served, True)
+        self.served_events = list(NEW_EVENTS + LATER_EVENTS)
+        self.connect()
+        self.sync()
+        self.consent()
+        folder = self.plain_folder()
+        facts = {
+            "prompt_id": "prompt-1",
+            "error": "rate_limit",
+            "from_model": "claude-sonnet-5-5",
+            "to_model": "claude-opus-5-5",
+            "source": "user",
+            "notification_type": "idle_prompt",
+            "expansion_type": "slash_command",
+            "command_name": "review",
+            "command_source": "plugin",
+            "tool_input": {"command": "gh pr create --fill"},
+            "tool_response": {"stdout": f"{PULL}\n"},
+        }
+        events = (*NEW_EVENTS, *LATER_EVENTS, "PostToolUse")
+        for number, event in enumerate(events):
+            self.hook(folder, tool_use_id=f"tool-{number}", event=event, fields=facts)
+        rows = self.rows()
+        self.assertEqual([row["event"] for row in rows], list(events))
+        for row in rows:
+            self.assertEqual(
+                row.keys() - {"prompt_id", "tool_use_id", "tool_name"}, PLAIN_ROW
+            )
+        self.assertEqual(self.drops(), {})
 
     def test_owner_consent_does_not_admit_a_named_run(self):
         self.connect(opt_in=False)

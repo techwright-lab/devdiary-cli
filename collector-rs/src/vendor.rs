@@ -59,6 +59,7 @@ impl Vendor {
                 "SubagentStop",
                 "SessionEnd",
                 "Interrupt",
+                "PostModelRequest",
             ],
         }
     }
@@ -66,8 +67,24 @@ impl Vendor {
     // Keep original hooks strict, and extend this list when adding a new event.
     pub fn added_later(self) -> &'static [&'static str] {
         match self {
-            Self::Claude => &["PermissionRequest"],
-            Self::Codex => &[],
+            Self::Claude => &[
+                "PermissionRequest",
+                "StopFailure",
+                "PermissionDenied",
+                "PostModelSwitch",
+                "Notification",
+                "UserPromptExpansion",
+            ],
+            Self::Codex => &["PostModelRequest"],
+        }
+    }
+    /// How many events each release of the hook registered, oldest first. A
+    /// plan of an older release names that many events, and `upgrade` and
+    /// `uninstall` of this build must still read it.
+    pub fn registered(self) -> &'static [usize] {
+        match self {
+            Self::Claude => &[9, 10, 13, 15],
+            Self::Codex => &[10, 11],
         }
     }
     pub fn service(self) -> &'static str {
@@ -93,6 +110,19 @@ impl Vendor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_newest_registration_holds_every_event_and_the_oldest_none_added_later() {
+        for vendor in [Vendor::Claude, Vendor::Codex] {
+            let counts = vendor.registered();
+            assert_eq!(counts.last(), Some(&vendor.events().len()));
+            assert_eq!(
+                counts[0],
+                vendor.events().len() - vendor.added_later().len()
+            );
+            assert!(counts.is_sorted());
+        }
+    }
 
     #[test]
     fn each_harness_has_its_own_launchd_label() {

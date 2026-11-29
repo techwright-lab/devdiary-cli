@@ -684,3 +684,684 @@ fn only_v2_rows_carry_session_mode_and_tool_timing() {
         assert_eq!(wire.get(field), None, "{field}");
     }
 }
+
+fn pushing(event: &str, pushes: serde_json::Value) -> serde_json::Value {
+    let mut row = local_v2();
+    row["event"] = event.into();
+    row["pushes"] = pushes;
+    row
+}
+
+#[test]
+fn v2_pushes_freeze_as_branch_and_commit_pairs() {
+    let config = installation();
+    let one = serde_json::json!({"branch": BRANCH, "sha": HEAD_SHA});
+    let other = serde_json::json!({"branch": "main", "sha": HEAD_SHA});
+    for event in ["PostToolUse", "PostToolUseFailure"] {
+        let row = pushing(event, serde_json::json!([one, other]));
+        let wire = frozen(&config, &row).expect(event);
+        assert_eq!(wire["pushes"], serde_json::json!([one, other]), "{event}");
+        assert!(wire.get("commits").is_some());
+    }
+    let mut alone = pushing("PostToolUse", serde_json::json!([one]));
+    let fields = alone.as_object_mut().unwrap();
+    fields.remove("commits");
+    fields.remove("overlap_count");
+    assert_eq!(frozen(&config, &alone).unwrap()["pushes"][0], one);
+    let eight: Vec<_> = (0..8)
+        .map(|i| serde_json::json!({"branch": format!("b{i}"), "sha": HEAD_SHA}))
+        .collect();
+    assert!(frozen(&config, &pushing("PostToolUse", eight.into())).is_some());
+}
+
+#[test]
+fn v2_refuses_malformed_pushes() {
+    let config = installation();
+    let one = serde_json::json!({"branch": BRANCH, "sha": HEAD_SHA});
+    let nine: Vec<_> = (0..9)
+        .map(|i| serde_json::json!({"branch": format!("b{i}"), "sha": HEAD_SHA}))
+        .collect();
+    for pushes in [
+        serde_json::json!([]),
+        serde_json::json!(nine),
+        serde_json::json!([one, one]),
+        serde_json::json!(one),
+        serde_json::json!([HEAD_SHA]),
+        serde_json::json!([{"branch": BRANCH}]),
+        serde_json::json!([{"sha": HEAD_SHA}]),
+        serde_json::json!([{"branch": BRANCH, "sha": HEAD_SHA, "remote": "origin"}]),
+        serde_json::json!([{"branch": "a b", "sha": HEAD_SHA}]),
+        serde_json::json!([{"branch": "a..b", "sha": HEAD_SHA}]),
+        serde_json::json!([{"branch": "refs/heads/main", "sha": HEAD_SHA}]),
+        serde_json::json!([{"branch": BRANCH, "sha": "abc"}]),
+        serde_json::json!([{"branch": BRANCH, "sha": HEAD_SHA.to_uppercase()}]),
+        serde_json::json!([{"branch": 7, "sha": HEAD_SHA}]),
+    ] {
+        let row = pushing("PostToolUse", pushes.clone());
+        assert!(frozen(&config, &row).is_none(), "{pushes}");
+    }
+}
+
+#[test]
+fn v2_pushes_ride_only_on_the_row_that_closes_a_bash_call_in_a_repository() {
+    let config = installation();
+    let pushes = serde_json::json!([{"branch": BRANCH, "sha": HEAD_SHA}]);
+    for event in ["PreToolUse", "Stop", "UserPromptSubmit", "SessionEnd"] {
+        let mut row = pushing(event, pushes.clone());
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("commits");
+        fields.remove("overlap_count");
+        assert!(frozen(&config, &row).is_none(), "{event}");
+    }
+    for (field, value) in [
+        ("tool_name", serde_json::json!("Edit")),
+        ("tool_use_id", serde_json::Value::Null),
+        ("repository_ref", serde_json::Value::Null),
+    ] {
+        let mut row = pushing("PostToolUse", pushes.clone());
+        let fields = row.as_object_mut().unwrap();
+        fields.remove("commits");
+        fields.remove("overlap_count");
+        row[field] = value;
+        assert!(frozen(&config, &row).is_none(), "{field}");
+    }
+}
+
+const PULL: &str = "https://github.com/acme/project/pull/12";
+
+fn acting(event: &str, change: serde_json::Value) -> serde_json::Value {
+    let mut row = on_event(event, change);
+    row["tool_name"] = "Bash".into();
+    row
+}
+
+#[test]
+fn v2_a_command_names_its_kinds_and_the_records_it_made() {
+    let config = installation();
+    let comment = format!("{PULL}#issuecomment-99");
+    for (event, change) in [
+        (
+            "PostToolUse",
+            serde_json::json!({"command_kinds": ["git_push"]}),
+        ),
+        (
+            "PostToolUseFailure",
+            serde_json::json!({"command_kinds": ["gh_pr_create"]}),
+        ),
+        (
+            "PostToolUse",
+            serde_json::json!({
+                "command_kinds": [
+                    "git_push", "gh_pr_create", "gh_pr_merge", "gh_pr_comment", "gh_pr_review",
+                    "gh_issue_create", "gh_issue_comment", "gh_issue_close",
+                ],
+            }),
+        ),
+        (
+            "PostToolUse",
+            serde_json::json!({
+                "command_kinds": ["git_push", "gh_pr_comment"], "outcome_urls": [PULL, comment],
+            }),
+        ),
+    ] {
+        let wire = frozen(&config, &acting(event, change.clone())).unwrap();
+        for (field, value) in change.as_object().unwrap() {
+            assert_eq!(&wire[field], value, "{event} {field}");
+        }
+    }
+}
+
+#[test]
+fn v2_a_row_outside_a_repository_carries_no_fact_of_a_later_event_or_command() {
+    let config = installation();
+    for event in ["StopFailure", "Notification", "UserPromptExpansion"] {
+        let row = outside(event, serde_json::json!({}));
+        assert!(frozen(&config, &row).is_some(), "{event}");
+    }
+    for (event, change) in [
+        (
+            "StopFailure",
+            serde_json::json!({"stop_error": "rate_limit"}),
+        ),
+        (
+            "PostModelSwitch",
+            serde_json::json!({"from_model": "claude-sonnet-5-5"}),
+        ),
+        (
+            "PostModelSwitch",
+            serde_json::json!({"switch_source": "user"}),
+        ),
+        (
+            "Notification",
+            serde_json::json!({"notification_type": "idle_prompt"}),
+        ),
+        (
+            "UserPromptExpansion",
+            serde_json::json!({"expansion_type": "slash_command"}),
+        ),
+        (
+            "UserPromptExpansion",
+            serde_json::json!({"command_name": "review"}),
+        ),
+        (
+            "UserPromptExpansion",
+            serde_json::json!({"command_source": "plugin"}),
+        ),
+        (
+            "PostToolUse",
+            serde_json::json!({"command_kinds": ["git_push"]}),
+        ),
+        (
+            "PostToolUse",
+            serde_json::json!({"command_kinds": ["gh_pr_create"], "outcome_urls": [PULL]}),
+        ),
+    ] {
+        assert!(
+            frozen(&config, &outside(event, change.clone())).is_none(),
+            "{event} {change}"
+        );
+    }
+    let mut counted = counting(
+        "Stop",
+        serde_json::json!({"token_usage": usage(), "model_request_count": 3}),
+    );
+    let fields = counted.as_object_mut().unwrap();
+    fields.retain(|key, _| key != "repository_ref" && !key.starts_with("orchestrator"));
+    assert!(frozen(&codex(), &counted).is_none(), "tokens");
+}
+
+#[test]
+fn v2_refuses_a_kind_or_a_url_that_does_not_fit_its_rule_or_its_row() {
+    let config = installation();
+    let created = serde_json::json!(["gh_pr_create"]);
+    let many: Vec<_> = (1..=9)
+        .map(|n| format!("https://github.com/acme/project/pull/{n}"))
+        .collect();
+    for (event, tool, change) in [
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": []}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": "git_push"}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": ["gh_pr_view"]}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": [1]}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": ["git_push", "git_push"]}),
+        ),
+        (
+            "PreToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": created}),
+        ),
+        (
+            "Stop",
+            "Bash",
+            serde_json::json!({"command_kinds": created}),
+        ),
+        (
+            "PostToolUse",
+            "Edit",
+            serde_json::json!({"command_kinds": created}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"outcome_urls": [PULL]}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": ["git_push"], "outcome_urls": [PULL]}),
+        ),
+        (
+            "PostToolUseFailure",
+            "Bash",
+            serde_json::json!({"command_kinds": created, "outcome_urls": [PULL]}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": created, "outcome_urls": []}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": created, "outcome_urls": [PULL, PULL]}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": created, "outcome_urls": many}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({"command_kinds": created, "outcome_urls": PULL}),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({
+                "command_kinds": created,
+                "outcome_urls": ["https://github.com/acme/project/pull/12/files"],
+            }),
+        ),
+        (
+            "PostToolUse",
+            "Bash",
+            serde_json::json!({
+                "command_kinds": created,
+                "outcome_urls": ["https://example.com/acme/project/pull/12"],
+            }),
+        ),
+    ] {
+        let mut row = acting(event, change.clone());
+        row["tool_name"] = tool.into();
+        assert!(frozen(&config, &row).is_none(), "{event} {tool} {change}");
+    }
+}
+
+#[test]
+fn only_v2_rows_carry_a_kind_or_a_url() {
+    let mut config = installation();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    let mut row = acting(
+        "PostToolUse",
+        serde_json::json!({"command_kinds": ["gh_pr_create"], "outcome_urls": [PULL]}),
+    );
+    row["schema_version"] = 1.into();
+    let wire = frozen(&config, &row).unwrap();
+    assert_eq!(wire.get("command_kinds"), None);
+    assert_eq!(wire.get("outcome_urls"), None);
+}
+
+fn counting(event: &str, change: serde_json::Value) -> serde_json::Value {
+    let mut row = on_event(event, change);
+    let fields = row.as_object_mut().unwrap();
+    fields.remove("tool_name");
+    fields.remove("tool_use_id");
+    row["runtime"] = "codex".into();
+    row["turn_id"] = "turn-1".into();
+    row
+}
+fn codex() -> devdiary::Object {
+    let mut config = installation();
+    config.insert("runtime".into(), "codex".into());
+    config
+}
+fn usage() -> serde_json::Value {
+    serde_json::json!({
+        "input": 78803, "cached_input": 41856, "cache_write_input": 0,
+        "output": 310, "reasoning_output": 64, "total": 79113,
+    })
+}
+
+#[test]
+fn v2_the_end_of_a_codex_turn_names_its_tokens_and_its_requests() {
+    let config = codex();
+    for event in ["Stop", "SubagentStop"] {
+        let row = counting(
+            event,
+            serde_json::json!({"token_usage": usage(), "model_request_count": 3}),
+        );
+        let wire = frozen(&config, &row).unwrap();
+        assert_eq!(wire["token_usage"], usage(), "{event}");
+        assert_eq!(wire["model_request_count"], 3, "{event}");
+    }
+    let mut most = usage();
+    most["total"] = 1_000_000_000_000u64.into();
+    let row = counting(
+        "Stop",
+        serde_json::json!({"token_usage": most, "model_request_count": 100_000}),
+    );
+    assert!(frozen(&config, &row).is_some());
+}
+
+#[test]
+fn v2_refuses_tokens_that_do_not_fit_their_rule_or_their_row() {
+    let config = codex();
+    let with = |key: &str, value: serde_json::Value| {
+        let mut changed = usage();
+        changed[key] = value;
+        changed
+    };
+    let mut short = usage();
+    short.as_object_mut().unwrap().remove("reasoning_output");
+    for (event, usage, requests) in [
+        ("Stop", usage(), serde_json::json!(0)),
+        ("Stop", usage(), serde_json::json!(100_001)),
+        ("Stop", usage(), serde_json::json!(1.5)),
+        ("Stop", usage(), serde_json::json!("3")),
+        ("Stop", usage(), serde_json::Value::Null),
+        ("Stop", serde_json::Value::Null, serde_json::json!(3)),
+        (
+            "Stop",
+            serde_json::json!([1, 2, 3, 4, 5, 6]),
+            serde_json::json!(3),
+        ),
+        ("Stop", short, serde_json::json!(3)),
+        ("Stop", with("input_tokens", 5.into()), serde_json::json!(3)),
+        ("Stop", with("input", (-1).into()), serde_json::json!(3)),
+        (
+            "Stop",
+            with("input", serde_json::json!(1.5)),
+            serde_json::json!(3),
+        ),
+        (
+            "Stop",
+            with("input", serde_json::json!(true)),
+            serde_json::json!(3),
+        ),
+        (
+            "Stop",
+            with("total", 1_000_000_000_001u64.into()),
+            serde_json::json!(3),
+        ),
+        ("UserPromptSubmit", usage(), serde_json::json!(3)),
+        ("SessionEnd", usage(), serde_json::json!(3)),
+    ] {
+        let mut row = counting(event, serde_json::json!({}));
+        row["token_usage"] = usage.clone();
+        row["model_request_count"] = requests.clone();
+        assert!(
+            frozen(&config, &row).is_none(),
+            "{event} {usage} {requests}"
+        );
+    }
+    let mut claude = counting(
+        "Stop",
+        serde_json::json!({"token_usage": usage(), "model_request_count": 3}),
+    );
+    claude["runtime"] = "claude-code".into();
+    assert!(frozen(&installation(), &claude).is_none(), "claude-code");
+}
+
+#[test]
+fn only_v2_rows_carry_tokens() {
+    let mut config = codex();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    let mut row = counting(
+        "Stop",
+        serde_json::json!({"token_usage": usage(), "model_request_count": 3}),
+    );
+    row["schema_version"] = 1.into();
+    let wire = frozen(&config, &row).unwrap();
+    assert_eq!(wire.get("token_usage"), None);
+    assert_eq!(wire.get("model_request_count"), None);
+}
+
+#[test]
+fn only_v2_rows_carry_pushes() {
+    let mut config = installation();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    let mut row = pushing(
+        "PostToolUse",
+        serde_json::json!([{"branch": BRANCH, "sha": HEAD_SHA}]),
+    );
+    row["schema_version"] = 1.into();
+    assert_eq!(frozen(&config, &row).unwrap().get("pushes"), None);
+}
+
+#[test]
+fn v2_a_failed_turn_names_its_error_and_a_switch_names_its_models() {
+    let config = installation();
+    let failed = on_event(
+        "StopFailure",
+        serde_json::json!({"stop_error": "rate_limit"}),
+    );
+    let wire = frozen(&config, &failed).unwrap();
+    assert_eq!(
+        (&wire["event"], &wire["stop_error"]),
+        (&"StopFailure".into(), &"rate_limit".into())
+    );
+    let switched = on_event(
+        "PostModelSwitch",
+        serde_json::json!({
+            "model": "claude-opus-5-5", "from_model": "claude-sonnet-5-5",
+            "switch_source": "user",
+        }),
+    );
+    let wire = frozen(&config, &switched).unwrap();
+    assert_eq!(wire["model"], "claude-opus-5-5");
+    assert_eq!(wire["from_model"], "claude-sonnet-5-5");
+    assert_eq!(wire["switch_source"], "user");
+    let denied = on_event("PermissionDenied", serde_json::json!({}));
+    assert_eq!(frozen(&config, &denied).unwrap()["tool_use_id"], "toolu_01");
+    for event in ["StopFailure", "PermissionDenied", "PostModelSwitch"] {
+        assert!(
+            frozen(&config, &on_event(event, serde_json::json!({}))).is_some(),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn v2_refuses_an_error_or_a_switch_on_another_event() {
+    let config = installation();
+    for (event, change) in [
+        ("Stop", serde_json::json!({"stop_error": "rate_limit"})),
+        (
+            "PostModelSwitch",
+            serde_json::json!({"stop_error": "rate_limit"}),
+        ),
+        (
+            "StopFailure",
+            serde_json::json!({"from_model": "claude-opus-5-5"}),
+        ),
+        ("SessionStart", serde_json::json!({"switch_source": "user"})),
+        (
+            "StopFailure",
+            serde_json::json!({"stop_error": "rate limit"}),
+        ),
+        ("StopFailure", serde_json::json!({"stop_error": 429})),
+        (
+            "PostModelSwitch",
+            serde_json::json!({"from_model": "claude-fable-5-2[1m]"}),
+        ),
+    ] {
+        assert!(
+            frozen(&config, &on_event(event, change.clone())).is_none(),
+            "{event} {change}"
+        );
+    }
+}
+
+#[test]
+fn v2_a_notification_names_its_kind_and_an_expansion_its_command() {
+    let config = installation();
+    let notified = on_event(
+        "Notification",
+        serde_json::json!({"notification_type": "idle_prompt"}),
+    );
+    assert_eq!(
+        frozen(&config, &notified).unwrap()["notification_type"],
+        "idle_prompt"
+    );
+    let expanded = on_event(
+        "UserPromptExpansion",
+        serde_json::json!({
+            "expansion_type": "slash_command", "command_name": "review",
+            "command_source": "plugin",
+        }),
+    );
+    let wire = frozen(&config, &expanded).unwrap();
+    assert_eq!(wire["expansion_type"], "slash_command");
+    assert_eq!(wire["command_name"], "review");
+    assert_eq!(wire["command_source"], "plugin");
+    for event in ["Notification", "UserPromptExpansion"] {
+        assert!(
+            frozen(&config, &on_event(event, serde_json::json!({}))).is_some(),
+            "{event}"
+        );
+    }
+}
+
+#[test]
+fn v2_refuses_a_notification_kind_or_a_command_on_another_event() {
+    let config = installation();
+    for (event, change) in [
+        (
+            "Stop",
+            serde_json::json!({"notification_type": "idle_prompt"}),
+        ),
+        (
+            "UserPromptExpansion",
+            serde_json::json!({"notification_type": "idle_prompt"}),
+        ),
+        (
+            "UserPromptSubmit",
+            serde_json::json!({"command_name": "review"}),
+        ),
+        (
+            "Notification",
+            serde_json::json!({"expansion_type": "slash_command"}),
+        ),
+        (
+            "Notification",
+            serde_json::json!({"command_source": "plugin"}),
+        ),
+        (
+            "Notification",
+            serde_json::json!({"notification_type": "needs input"}),
+        ),
+        (
+            "UserPromptExpansion",
+            serde_json::json!({"command_name": "review now"}),
+        ),
+        (
+            "UserPromptExpansion",
+            serde_json::json!({"command_name": ["review"]}),
+        ),
+    ] {
+        assert!(
+            frozen(&config, &on_event(event, change.clone())).is_none(),
+            "{event} {change}"
+        );
+    }
+}
+
+#[test]
+fn v2_checkout_state_rides_on_a_failed_turn() {
+    let wire = frozen(&installation(), &at_checkout("StopFailure")).unwrap();
+    assert_eq!(wire["branch"], BRANCH);
+}
+
+#[test]
+fn only_v2_rows_carry_an_error_or_a_switch() {
+    let mut config = installation();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    for (event, change) in [
+        (
+            "StopFailure",
+            serde_json::json!({"stop_error": "rate_limit"}),
+        ),
+        (
+            "PostModelSwitch",
+            serde_json::json!({"from_model": "a", "switch_source": "user"}),
+        ),
+    ] {
+        let mut row = on_event(event, change);
+        row["schema_version"] = 1.into();
+        let wire = frozen(&config, &row).unwrap();
+        for field in ["stop_error", "from_model", "switch_source"] {
+            assert_eq!(wire.get(field), None, "{field}");
+        }
+    }
+}
+
+fn touching(event: &str, tool: &str, paths: serde_json::Value) -> serde_json::Value {
+    let mut row = on_event(event, serde_json::json!({"paths": paths}));
+    row["tool_name"] = tool.into();
+    row
+}
+
+#[test]
+fn v2_paths_ride_on_the_row_that_closes_a_file_tool_s_call() {
+    let config = installation();
+    let paths = serde_json::json!([
+        "src/app.rs",
+        "docs/a file (1).md",
+        ".github/workflows/ci.yml"
+    ]);
+    for tool in [
+        "Edit",
+        "MultiEdit",
+        "Write",
+        "Read",
+        "NotebookEdit",
+        "apply_patch",
+    ] {
+        for event in ["PostToolUse", "PostToolUseFailure"] {
+            let wire = frozen(&config, &touching(event, tool, paths.clone())).expect(tool);
+            assert_eq!(wire["paths"], paths, "{tool} {event}");
+        }
+    }
+    let eight: Vec<_> = (0..8).map(|i| format!("f{i}")).collect();
+    assert!(frozen(&config, &touching("PostToolUse", "Edit", eight.into())).is_some());
+    let long = serde_json::json!(["a".repeat(1024)]);
+    assert!(frozen(&config, &touching("PostToolUse", "Edit", long)).is_some());
+    for (event, tool) in [
+        ("PreToolUse", "Edit"),
+        ("PostToolUse", "Bash"),
+        ("Stop", "Edit"),
+    ] {
+        assert!(
+            frozen(&config, &touching(event, tool, paths.clone())).is_none(),
+            "{event} {tool}"
+        );
+    }
+    let mut outside = touching("PostToolUse", "Edit", paths);
+    outside["repository_ref"] = serde_json::Value::Null;
+    assert!(frozen(&config, &outside).is_none());
+}
+
+#[test]
+fn v2_refuses_malformed_paths() {
+    let config = installation();
+    let nine: Vec<_> = (0..9).map(|i| format!("f{i}")).collect();
+    for paths in [
+        serde_json::json!([]),
+        serde_json::json!(nine),
+        serde_json::json!("src/app.rs"),
+        serde_json::json!(["src/app.rs", "src/app.rs"]),
+        serde_json::json!([7]),
+        serde_json::json!([""]),
+        serde_json::json!(["/etc/hosts"]),
+        serde_json::json!(["~/notes.md"]),
+        serde_json::json!(["src//app.rs"]),
+        serde_json::json!(["src/"]),
+        serde_json::json!(["./src/app.rs"]),
+        serde_json::json!(["src/../../etc/hosts"]),
+        serde_json::json!(["src\\app.rs"]),
+        serde_json::json!(["src/a\nb.rs"]),
+        serde_json::json!(["src/na\u{ef}ve.rs"]),
+        serde_json::json!(["a".repeat(1025)]),
+    ] {
+        let row = touching("PostToolUse", "Edit", paths.clone());
+        assert!(frozen(&config, &row).is_none(), "{paths}");
+    }
+}
+
+#[test]
+fn only_v2_rows_carry_paths() {
+    let mut config = installation();
+    config.insert("observation_schema_versions".into(), serde_json::json!([1]));
+    let mut row = touching("PostToolUse", "Edit", serde_json::json!(["src/app.rs"]));
+    row["schema_version"] = 1.into();
+    assert_eq!(frozen(&config, &row).unwrap().get("paths"), None);
+}

@@ -45,7 +45,7 @@ pub const REASONS: [&str; 18] = [
 
 // Append only: an event's index is its byte in the log. Only these fixed
 // names are ever written, never a name taken from the hook input.
-pub const EVENTS: [&str; 11] = [
+pub const EVENTS: [&str; 17] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
@@ -57,6 +57,12 @@ pub const EVENTS: [&str; 11] = [
     "SubagentStop",
     "SessionEnd",
     "Interrupt",
+    "StopFailure",
+    "PermissionDenied",
+    "PostModelSwitch",
+    "Notification",
+    "UserPromptExpansion",
+    "PostModelRequest",
 ];
 
 /// Drop counts by reason, and by reason and hook event where the event is

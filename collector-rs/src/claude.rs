@@ -11,10 +11,12 @@ use crate::{
     object,
     orchestrators::{self, Declared},
     ordered::{self, Json},
+    outcomes,
     reflog::{self, Appended},
     store::{
-        Bracket, CHECKOUT_STATE, DECLARED_RUN, FINGERPRINT, PROMPT_FACTS, SESSION_MODE,
-        SETTINGS_LOCK, Store, TOOL_TIMING, create_private, owner_writable, private,
+        Bracket, CHECKOUT_STATE, DECLARED_RUN, FINGERPRINT, OUTCOMES, PATHS, PROMPT_FACTS, PUSHES,
+        SESSION_MODE, SETTINGS_LOCK, Store, TOKEN_USAGE, TOOL_TIMING, Tokens, Turn, create_private,
+        owner_writable, private,
     },
     text, token,
     vendor::Vendor,
@@ -30,7 +32,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub const EVENTS: [&str; 10] = [
+pub const EVENTS: [&str; 15] = [
     "SessionStart",
     "UserPromptSubmit",
     "PreToolUse",
@@ -41,6 +43,11 @@ pub const EVENTS: [&str; 10] = [
     "SubagentStart",
     "SubagentStop",
     "SessionEnd",
+    "StopFailure",
+    "PermissionDenied",
+    "PostModelSwitch",
+    "Notification",
+    "UserPromptExpansion",
 ];
 const MAX_PLAN: usize = 65536;
 const DECLARED_RUN_ENV: &str = "DEVDIARY_RUN_REF";
@@ -762,13 +769,7 @@ fn load(plan_path: &Path) -> Result<Object> {
         }
     }
     let absent_hooks = p["absent_hooks"].as_bool().ok_or("invalid_plan")?;
-    if absent_hooks
-        && ![
-            vendor(&p)?.events().len(),
-            vendor(&p)?.events().len() - vendor(&p)?.added_later().len(),
-        ]
-        .contains(&absent.len())
-    {
+    if absent_hooks && !vendor(&p)?.registered().contains(&absent.len()) {
         return Err("invalid_plan".into());
     }
     Ok(p)
@@ -1139,7 +1140,7 @@ fn without(p: &Object, raw: &[u8]) -> Result<Vec<u8>> {
     ordered::render(&ordered, raw)
 }
 
-const HOOK_FIELDS: [&str; 16] = [
+const HOOK_FIELDS: [&str; 24] = [
     "hook_event_name",
     "session_id",
     "cwd",
@@ -1156,14 +1157,51 @@ const HOOK_FIELDS: [&str; 16] = [
     "effort",
     "duration_ms",
     "is_interrupt",
+    "error",
+    "from_model",
+    "to_model",
+    "notification_type",
+    "expansion_type",
+    "command_name",
+    "command_source",
+    "token_usage",
 ];
 /// The text Claude Code puts at the start of a prompt that it sends itself
 /// when background work reports back.
 const HARNESS_PROMPT: &str = "<task-notification>";
 const HARNESS_ORIGIN: &str = "prompt_origin";
 
+// A value of a type that a visitor has no use for is read and dropped, and
+// costs the event nothing.
+macro_rules! drop_other_types {
+    ($nothing:expr) => {
+        fn visit_bool<E>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok($nothing)
+        }
+        fn visit_i64<E>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok($nothing)
+        }
+        fn visit_u64<E>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok($nothing)
+        }
+        fn visit_f64<E>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok($nothing)
+        }
+        fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+            Ok($nothing)
+        }
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+            Ok($nothing)
+        }
+    };
+}
+
 // Compares the start of a prompt and keeps none of it. A prompt of another
-// type has no start to compare and costs the event nothing.
+// type has no start to compare.
 struct PromptStart(bool);
 impl<'de> serde::Deserialize<'de> for PromptStart {
     fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
@@ -1176,28 +1214,7 @@ impl<'de> serde::Deserialize<'de> for PromptStart {
             fn visit_str<E>(self, prompt: &str) -> std::result::Result<bool, E> {
                 Ok(prompt.starts_with(HARNESS_PROMPT))
             }
-            fn visit_bool<E>(self, _: bool) -> std::result::Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_i64<E>(self, _: i64) -> std::result::Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_u64<E>(self, _: u64) -> std::result::Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_f64<E>(self, _: f64) -> std::result::Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_unit<E>(self) -> std::result::Result<bool, E> {
-                Ok(false)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<bool, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(false)
-            }
+            drop_other_types!(false);
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
                 mut map: A,
@@ -1211,6 +1228,124 @@ impl<'de> serde::Deserialize<'de> for PromptStart {
         }
         de.deserialize_any(Start).map(Self)
     }
+}
+
+/// Where the parser puts the files that a tool call names. No hook input has
+/// this key: the parser keeps only the keys of `HOOK_FIELDS` from the input.
+const TOOL_FILES: &str = "tool_files";
+/// The kinds of the commands that a tool call ran, and the outcome URLs in its
+/// output. The parser keeps them the same way.
+const TOOL_COMMANDS: &str = "tool_commands";
+const TOOL_URLS: &str = "tool_urls";
+const MAX_FILES: usize = 8;
+const MAX_FILE_NAME: usize = 4096;
+/// A Codex patch names each file it changes on a line of its own.
+const PATCH_HEADERS: [&str; 4] = [
+    "*** Add File: ",
+    "*** Update File: ",
+    "*** Delete File: ",
+    "*** Move to: ",
+];
+
+// Keeps two facts of a tool's input and nothing else of it. The file names:
+// the one that a file tool of Claude Code names, and the headers of a Codex
+// patch. And the kinds of the commands in a shell command line. Which of the
+// two a `command` holds is known only with the tool's name.
+#[derive(Default)]
+struct ToolInput {
+    files: Vec<String>,
+    kinds: Vec<&'static str>,
+}
+impl<'de> serde::Deserialize<'de> for ToolInput {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct Input;
+        impl<'de> serde::de::Visitor<'de> for Input {
+            type Value = ToolInput;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("tool input")
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<ToolInput, E> {
+                Ok(ToolInput::default())
+            }
+            drop_other_types!(ToolInput::default());
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<ToolInput, A::Error> {
+                let (mut named, mut patched) = (Vec::new(), Vec::new());
+                let mut kinds = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "file_path" | "notebook_path" => {
+                            if let Value::String(file) = map.next_value::<Value>()? {
+                                named.push(file);
+                            }
+                        }
+                        "command" => {
+                            if let Value::String(command) = map.next_value::<Value>()? {
+                                patched = patch_files(&command);
+                                kinds = outcomes::command_kinds(&command);
+                            }
+                        }
+                        _ => {
+                            map.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                named.append(&mut patched);
+                named.retain(|file| !file.is_empty() && file.len() <= MAX_FILE_NAME);
+                named.truncate(MAX_FILES);
+                Ok(ToolInput {
+                    files: named,
+                    kinds,
+                })
+            }
+        }
+        de.deserialize_any(Input)
+    }
+}
+// Keeps the outcome URLs of a tool's output and nothing else of it. Codex
+// gives the output as text. Claude Code gives an object, and a command's
+// standard output is its `stdout`.
+struct OutputUrls(Vec<String>);
+impl<'de> serde::Deserialize<'de> for OutputUrls {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        struct Output;
+        impl<'de> serde::de::Visitor<'de> for Output {
+            type Value = Vec<String>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("tool output")
+            }
+            fn visit_str<E>(self, output: &str) -> std::result::Result<Vec<String>, E> {
+                Ok(outcomes::urls(output))
+            }
+            drop_other_types!(Vec::new());
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> std::result::Result<Vec<String>, A::Error> {
+                let mut found = Vec::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "stdout" {
+                        found = map.next_value::<OutputUrls>()?.0;
+                    } else {
+                        map.next_value::<serde::de::IgnoredAny>()?;
+                    }
+                }
+                Ok(found)
+            }
+        }
+        de.deserialize_any(Output).map(Self)
+    }
+}
+fn patch_files(patch: &str) -> Vec<String> {
+    let header = |line: &str| {
+        PATCH_HEADERS
+            .iter()
+            .find_map(|start| line.strip_prefix(start))
+            .map(|file| file.trim_end().to_owned())
+    };
+    patch.lines().filter_map(header).take(MAX_FILES).collect()
 }
 
 fn fields(raw: &[u8], vendor: Vendor) -> Result<Object> {
@@ -1235,6 +1370,19 @@ fn fields(raw: &[u8], vendor: Vendor) -> Result<Object> {
                 } else if key == "prompt" && self.0 == Vendor::Claude {
                     if map.next_value::<PromptStart>()?.0 {
                         out.insert(HARNESS_ORIGIN.into(), "harness".into());
+                    }
+                } else if key == "tool_input" {
+                    let input = map.next_value::<ToolInput>()?;
+                    if !input.files.is_empty() {
+                        out.insert(TOOL_FILES.into(), input.files.into());
+                    }
+                    if !input.kinds.is_empty() {
+                        out.insert(TOOL_COMMANDS.into(), input.kinds.into());
+                    }
+                } else if key == "tool_response" {
+                    let urls = map.next_value::<OutputUrls>()?.0;
+                    if !urls.is_empty() {
+                        out.insert(TOOL_URLS.into(), urls.into());
                     }
                 } else {
                     map.next_value::<serde::de::IgnoredAny>()?;
@@ -1392,8 +1540,13 @@ fn normalize(data: &Object, config: &Object, state: &Path) -> Result<(Object, Op
     {
         out.insert("reason".into(), data["reason"].clone());
     }
-    if (["PreToolUse", "PostToolUse", "PostToolUseFailure"].contains(&event)
-        || (vendor == Vendor::Codex && event == "PermissionRequest"))
+    const TOOL_EVENTS: [&str; 4] = [
+        "PreToolUse",
+        "PostToolUse",
+        "PostToolUseFailure",
+        "PermissionDenied",
+    ];
+    if (TOOL_EVENTS.contains(&event) || (vendor == Vendor::Codex && event == "PermissionRequest"))
         && data
             .get("tool_name")
             .and_then(Value::as_str)
@@ -1401,9 +1554,35 @@ fn normalize(data: &Object, config: &Object, state: &Path) -> Result<(Object, Op
     {
         out.insert("tool_name".into(), data["tool_name"].clone());
     }
+    // A model's name can hold a character the wire refuses; the row then
+    // says only that the model changed.
+    let named = |key: &str| data.get(key).filter(|v| v.as_str().is_some_and(token));
+    let renamed: &[(&str, &str)] = match event {
+        "StopFailure" => &[("stop_error", "error")],
+        "PostModelSwitch" => &[
+            ("model", "to_model"),
+            ("from_model", "from_model"),
+            ("switch_source", "source"),
+        ],
+        "Notification" => &[("notification_type", "notification_type")],
+        // The command's arguments and the text it expands to are not kept.
+        "UserPromptExpansion" => &[
+            ("expansion_type", "expansion_type"),
+            ("command_name", "command_name"),
+            ("command_source", "command_source"),
+        ],
+        _ => &[],
+    };
+    for (field, key) in renamed {
+        if let Some(value) = named(key).filter(|_| in_repository(&out)) {
+            out.insert((*field).into(), value.clone());
+        }
+    }
     let identity = match event {
-        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" => out.get("tool_use_id").cloned(),
-        "UserPromptSubmit" | "Stop" | "Interrupt" => out.get(turn_key).cloned(),
+        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionDenied" => {
+            out.get("tool_use_id").cloned()
+        }
+        "UserPromptSubmit" | "Stop" | "StopFailure" | "Interrupt" => out.get(turn_key).cloned(),
         "SubagentStart" | "SubagentStop" if vendor == Vendor::Codex => out
             .get("agent_id")
             .zip(out.get("turn_id"))
@@ -1552,18 +1731,196 @@ fn bracket(store: &Store, state: &Path, row: &mut Object, gitdir: &Path) -> Resu
             }
         }
         "PostToolUse" | "PostToolUseFailure" => {
+            let opened = store.bracket_opened(&call)?;
             if let Some((mark, overlap)) = store.close_bracket(&call, at)? {
                 linked(state, row, reflog::appended(gitdir, mark), overlap);
+                if let Some(opened) = opened {
+                    pushes(store, row, gitdir, opened, at)?;
+                }
             }
         }
         _ => {}
     }
     Ok(())
 }
+// A file is named by its path from the top of the checkout. A file outside the
+// checkout, and a name the wire refuses, is left out.
+fn paths(store: &Store, row: &mut Object, data: &Object, gitdir: &Path) -> Result<()> {
+    let closes = ["PostToolUse", "PostToolUseFailure"].contains(&text(row, "event")?);
+    let tool = row.get("tool_name").and_then(Value::as_str);
+    let files = data.get(TOOL_FILES).and_then(Value::as_array);
+    let (Some(files), true, true) = (
+        files,
+        closes && tool.is_some_and(crate::file_tool),
+        row.contains_key("repository_ref"),
+    ) else {
+        return Ok(());
+    };
+    if !store.accepts(&PATHS)? {
+        return Ok(());
+    }
+    let Some(top) = checkout::top(gitdir) else {
+        return Ok(());
+    };
+    let cwd = Path::new(text(data, "cwd")?);
+    let mut found = Vec::<Value>::new();
+    for file in files.iter().filter_map(Value::as_str) {
+        let inside = checkout::inside(&top, &cwd.join(file));
+        if let Some(path) = inside.filter(|path| crate::repository_path(path))
+            && !found.iter().any(|seen| seen == &path)
+        {
+            found.push(path.into());
+        }
+    }
+    if !found.is_empty() {
+        row.insert("paths".into(), found.into());
+    }
+    Ok(())
+}
+// The kind of a command rides on the row that closes its call. A URL in the
+// output names a record only where the command makes or changes one: the
+// output of a command that reads names what the session looked at.
+fn outcomes(store: &Store, row: &mut Object, data: &Object) -> Result<()> {
+    let ended = text(row, "event")? == "PostToolUse";
+    let closes = (ended || text(row, "event")? == "PostToolUseFailure")
+        && row.get("tool_name") == Some(&json!("Bash"));
+    let Some(kinds) = data
+        .get(TOOL_COMMANDS)
+        .filter(|_| closes && in_repository(row))
+    else {
+        return Ok(());
+    };
+    if !store.accepts(&OUTCOMES)? {
+        return Ok(());
+    }
+    let acts = kinds.as_array().is_some_and(|kinds| {
+        kinds
+            .iter()
+            .filter_map(Value::as_str)
+            .any(outcomes::acts_on_github)
+    });
+    row.insert("command_kinds".into(), kinds.clone());
+    if let Some(urls) = data.get(TOOL_URLS).filter(|_| acts && ended) {
+        row.insert("outcome_urls".into(), urls.clone());
+    }
+    Ok(())
+}
+/// The Codex event for one request to the model. It is never a row.
+const MODEL_REQUEST: &str = "PostModelRequest";
+/// The counts of a model request as Codex names them, in the order of
+/// `crate::TOKEN_COUNTS`.
+const REQUEST_COUNTS: [&str; crate::TOKEN_COUNTS.len()] = [
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_input_tokens",
+    "output_tokens",
+    "reasoning_output_tokens",
+    "total_tokens",
+];
+
+fn turn(row: &Object) -> Option<Turn<'_>> {
+    let named = |key| row.get(key).and_then(Value::as_str);
+    Some(Turn {
+        session_id: named("session_id")?,
+        agent_id: named("agent_id"),
+        turn_id: named("turn_id")?,
+    })
+}
+// Codex reports the tokens of each model request, and the wire takes one sum
+// for a turn. The hook adds on this machine from the first request, also
+// before the server accepts the sum: a sum that starts in the middle of a
+// turn is a wrong number. A request that was cancelled has no counts.
+fn count_tokens(store: &Store, row: &Object, data: &Object) -> Result<()> {
+    let usage = data.get("token_usage").and_then(Value::as_object);
+    let (Some(usage), Some(turn), 2) = (usage, turn(row), crate::wire_version(&store.config))
+    else {
+        return Ok(());
+    };
+    if !in_repository(row) {
+        return Ok(());
+    }
+    let mut used = Tokens::default();
+    for (count, name) in used.iter_mut().zip(REQUEST_COUNTS) {
+        *count = match usage.get(name) {
+            None => 0,
+            Some(n) => match n.as_u64().filter(|n| *n <= crate::MAX_TOKENS) {
+                Some(n) => n,
+                None => return Ok(()),
+            },
+        };
+    }
+    store.add_tokens(&turn, used, nanos_now()?)
+}
+// The row that ends a turn takes the turn's sum, the main thread's `Stop` its
+// own and a subagent's `SubagentStop` its own. A sum past the wire's limits
+// is left out: a part of it is a wrong number.
+fn token_usage(store: &Store, row: &mut Object) -> Result<()> {
+    if row.get("runtime") != Some(&json!(Vendor::Codex.runtime()))
+        || !["Stop", "SubagentStop"].contains(&text(row, "event")?)
+    {
+        return Ok(());
+    }
+    let Some(turn) = turn(row) else {
+        return Ok(());
+    };
+    let Some((used, requests)) = store.take_tokens(&turn)? else {
+        return Ok(());
+    };
+    if !store.accepts(&TOKEN_USAGE)?
+        || requests > crate::MAX_MODEL_REQUESTS
+        || used.iter().any(|n| *n > crate::MAX_TOKENS)
+    {
+        return Ok(());
+    }
+    let usage: Object = crate::TOKEN_COUNTS
+        .iter()
+        .zip(used)
+        .map(|(name, n)| ((*name).to_owned(), n.into()))
+        .collect();
+    row.insert("token_usage".into(), usage.into());
+    row.insert("model_request_count".into(), requests.into());
+    Ok(())
+}
+// Only a push of the checkout's own branch is read, to the remote that names
+// the repository. Another checkout cannot have this branch, so its push during
+// the call goes elsewhere. A saved upstream can be a shared branch, such as
+// the one this branch started from, so there only a push of HEAD is this call's.
+fn pushes(store: &Store, row: &mut Object, gitdir: &Path, opened: i64, closed: i64) -> Result<()> {
+    const SECOND: i64 = 1_000_000_000;
+    if !row.contains_key("repository_ref") || !store.accepts(&PUSHES)? {
+        return Ok(());
+    }
+    let checkout::Head {
+        branch: Some(local),
+        commit,
+    } = checkout::head(gitdir)
+    else {
+        return Ok(());
+    };
+    let (since, until) = (opened.div_euclid(SECOND), closed.div_euclid(SECOND));
+    let mut found = Vec::<Value>::new();
+    for (branch, log) in checkout::push_logs(gitdir, &local) {
+        for sha in reflog::pushed(&log, since, until) {
+            if branch == local || Some(&sha) == commit.as_ref() {
+                found.push(json!({"branch": branch, "sha": sha}));
+            }
+        }
+    }
+    if !found.is_empty() {
+        row.insert("pushes".into(), found.into());
+    }
+    Ok(())
+}
 // Read where a session or a turn starts or ends: a branch can change between them.
 fn checkout_state(store: &Store, row: &mut Object, gitdir: &Path) -> Result<()> {
-    let boundary =
-        ["SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"].contains(&text(row, "event")?);
+    const BOUNDARIES: [&str; 5] = [
+        "SessionStart",
+        "UserPromptSubmit",
+        "Stop",
+        "StopFailure",
+        "SessionEnd",
+    ];
+    let boundary = BOUNDARIES.contains(&text(row, "event")?);
     if !boundary || !store.accepts(&CHECKOUT_STATE)? {
         return Ok(());
     }
@@ -1681,7 +2038,13 @@ pub fn hook_for(plan_path: &Path, raw: Result<Vec<u8>>, selected: Vendor) -> Res
     if let Err(error) = &outcome {
         // `fields` accepted only an event this harness names.
         let event = data.get("hook_event_name").and_then(Value::as_str);
-        drops::note(state, drop_reason(error.as_ref()), event);
+        let reason = drop_reason(error.as_ref());
+        // A model request is never a row, so one outside the recording scope
+        // is no lost row: the rows of its session are counted.
+        let unscoped = ["outside_scope", "unknown_repository"].contains(&reason);
+        if !(unscoped && event == Some(MODEL_REQUEST)) {
+            drops::note(state, reason, event);
+        }
     }
     outcome
 }
@@ -1719,6 +2082,14 @@ fn capture(plan_path: &Path, p: &Object, state: &Path, data: &Object) -> Result<
     let Some((mut row, gitdir)) = normalized else {
         return store.self_test(session);
     };
+    // The server gives a new event its meaning before the hook sends one.
+    // Until then the event is not a row and not a drop.
+    if !store.accepts_event(text(&row, "event")?)? {
+        return release(&store, &row);
+    }
+    if text(&row, "event")? == MODEL_REQUEST {
+        return count_tokens(&store, &row, data);
+    }
     if store.accepts(&DECLARED_RUN)?
         && let Some(run) = declared_run()
     {
@@ -1727,16 +2098,31 @@ fn capture(plan_path: &Path, p: &Object, state: &Path, data: &Object) -> Result<
     if let Some(gitdir) = gitdir {
         bracket(&store, state, &mut row, &gitdir)?;
         checkout_state(&store, &mut row, &gitdir)?;
+        paths(&store, &mut row, data, &gitdir)?;
     }
     prompt_facts(&store, &mut row, data)?;
     session_mode(&store, &mut row, data)?;
     tool_timing(&store, &mut row, data)?;
-    if ["UserPromptSubmit", "Stop", "SessionEnd", "Interrupt"].contains(&text(&row, "event")?) {
-        store.release_brackets(text(&row, "session_id")?, nanos_now()?)?;
-    }
+    outcomes(&store, &mut row, data)?;
+    token_usage(&store, &mut row)?;
+    release(&store, &row)?;
     // A racing duplicate has the same UUID but a new observation timestamp.
     // The store's conflict refusal keeps the first observation unrewritten.
     store.collect(&serde_json::to_vec(&row)?)
+}
+// No tool call of a turn is still running where the turn starts or ends.
+fn release(store: &Store, row: &Object) -> Result<()> {
+    const TURN_EDGES: [&str; 5] = [
+        "UserPromptSubmit",
+        "Stop",
+        "StopFailure",
+        "SessionEnd",
+        "Interrupt",
+    ];
+    if TURN_EDGES.contains(&text(row, "event")?) {
+        store.release_brackets(text(row, "session_id")?, nanos_now()?)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1978,6 +2364,33 @@ mod recovery_tests {
     }
 
     #[test]
+    fn a_plan_of_an_older_release_names_fewer_events_and_still_loads() {
+        let (_dir, plan) = fixture(json!({}));
+        let written = load(&plan).unwrap();
+        assert_eq!(written["absent_events"].as_array().unwrap().len(), 15);
+        let later = Vendor::Claude.added_later();
+        let first: Vec<_> = EVENTS.iter().filter(|e| !later.contains(e)).collect();
+        let with = |more: &[&str]| {
+            let mut p = written.clone();
+            let events: Vec<_> = first
+                .iter()
+                .map(|e| **e)
+                .chain(more.iter().copied())
+                .collect();
+            p.insert("absent_events".into(), json!(events));
+            fs::write(&plan, serde_json::to_vec(&p).unwrap()).unwrap();
+            load(&plan).map(|_| ())
+        };
+        assert!(with(&[]).is_ok(), "0.4: 9 events");
+        assert!(with(&["PermissionRequest"]).is_ok(), "0.6: 10 events");
+        assert!(with(&["PermissionRequest", "StopFailure"]).is_err());
+        assert!(with(&["PermissionRequest", "StopFailure", "PermissionDenied"]).is_err());
+        assert!(with(&later[..4]).is_ok(), "13 events");
+        assert!(with(&later[..5]).is_err());
+        assert!(with(later).is_ok());
+    }
+
+    #[test]
     fn a_type_valid_original_presence_change_is_refused_before_any_write() {
         for (original, change) in [
             (
@@ -2214,5 +2627,71 @@ mod stale_tests {
         assert_eq!(stale_entries(&m.settings, Some(&own)), 1);
         assert_eq!(stale_entries(&m.settings, None), 2);
         assert_eq!(stale_entries(&m.path("missing.json"), None), 0);
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::*;
+
+    fn parsed(input: Value, vendor: Vendor) -> Object {
+        let raw = json!({"hook_event_name": "PostToolUse", "session_id": "s", "cwd": "/r",
+            "tool_name": "Edit", "tool_input": input});
+        fields(&serde_json::to_vec(&raw).unwrap(), vendor).unwrap()
+    }
+    fn files(input: Value) -> Option<Value> {
+        parsed(input, Vendor::Claude).get(TOOL_FILES).cloned()
+    }
+
+    #[test]
+    fn only_the_file_name_of_a_tool_input_is_kept() {
+        let edit =
+            json!({"file_path": "/r/src/a.rs", "old_string": "PRIVATE", "new_string": "PRIVATE"});
+        let data = parsed(edit, Vendor::Claude);
+        assert_eq!(data[TOOL_FILES], json!(["/r/src/a.rs"]));
+        assert!(!serde_json::to_string(&data).unwrap().contains("PRIVATE"));
+        assert_eq!(
+            files(json!({"notebook_path": "/r/n.ipynb", "new_source": "PRIVATE"})),
+            Some(json!(["/r/n.ipynb"]))
+        );
+        for other in [
+            json!("/r/a.rs"),
+            json!(7),
+            json!(null),
+            json!([{"file_path": "/r/a.rs"}]),
+            json!({"file_path": 7}),
+            json!({"file_path": ""}),
+            json!({"file_path": "x".repeat(MAX_FILE_NAME + 1)}),
+            json!({"pattern": "/r/a.rs", "path": "/r"}),
+            json!({"command": "cat /r/a.rs"}),
+        ] {
+            assert_eq!(files(other.clone()), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn a_patch_names_its_files_in_its_headers() {
+        let patch = "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-PRIVATE\n+PRIVATE\n\
+            +*** Add File: not/a/header\n*** Add File: docs/b.md\r\n+PRIVATE\n\
+            *** Delete File: old.txt\n*** Update File: c.rs\n*** Move to: d.rs\n*** End Patch\n";
+        let data = parsed(json!({"command": patch}), Vendor::Codex);
+        assert_eq!(
+            data[TOOL_FILES],
+            json!(["src/a.rs", "docs/b.md", "old.txt", "c.rs", "d.rs"])
+        );
+        assert!(!serde_json::to_string(&data).unwrap().contains("PRIVATE"));
+        let many: String = (0..12).map(|i| format!("*** Add File: f{i}\n")).collect();
+        let kept = files(json!({"command": many})).unwrap();
+        assert_eq!(kept.as_array().unwrap().len(), MAX_FILES);
+        assert_eq!(kept[7], "f7");
+    }
+
+    #[test]
+    fn an_input_key_with_the_parser_s_own_name_is_not_kept() {
+        let raw = json!({"hook_event_name": "PostToolUse", "session_id": "s", "cwd": "/r",
+            "tool_files": ["/r/forged"], "prompt_origin": "harness"});
+        let data = fields(&serde_json::to_vec(&raw).unwrap(), Vendor::Claude).unwrap();
+        assert_eq!(data.get(TOOL_FILES), None);
+        assert_eq!(data.get(HARNESS_ORIGIN), None);
     }
 }
